@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 
+import type { Row } from '../types'
 import { ago } from './board.ts'
-import { branchIssues, checkRows, deskRuns, gpuUse, lastFailure, runningChecks, slotCounts, stallNote, stopAsk, timeLeft,
-  unitFailures, unitRequests, unitRows, waitingRequest } from './units.ts'
+import { branchIssues, checkRows, deskRuns, gpuUse, lastFailure, reviewFailure, runningChecks, slotCounts, stallNote,
+  stopAsk, timeLeft, unitFailures, unitRequests, unitRows, waitingRequest, withFailure } from './units.ts'
 import type { DeskRun, RunningCheck, UnitContext } from './units.ts'
 
 const NOW = Date.parse('2026-10-29T12:00:00Z')
@@ -99,11 +100,11 @@ test('a stalled agent on an issue has Stop Command, which asks with the command 
     desk(5, 'chore', 'audit', 'running', { stalled }),
   ], context())
   expect(rows.map(row => [row.actions, row.stopAsk])).toEqual([
-    [['open', 'stop-command', 'pause'], 'Stop Bash: cargo test … after 12 min? The agent goes on with its failure.'],
+    [['open', 'stop-command', 'pause'], 'Stop Bash: cargo test … after 12 min? The agent sees it fail and keeps going.'],
     [['open', 'pause'], undefined],
     [[], undefined]])
   expect(stopAsk(NOW, { since: '2026-10-29T11:00:00Z', tool: 'mcp__godot__run' })).toBe(
-    'Stop mcp__godot__run after 60 min? The agent goes on with its failure.')
+    'Stop mcp__godot__run after 60 min? The agent sees it fail and keeps going.')
   expect(stopAsk(NOW, { since: 'soon', tool: 'Bash' })).toBe(undefined)
 })
 
@@ -138,11 +139,11 @@ test('a unit on a number the board doesn\'t know shows the number, without a lin
     ['pause']])
 })
 
-test('a unit that failed, timed out, or vanished shows in Needs You while its issue or PR is open', () => {
+test('a unit that failed, timed out, or vanished shows in Needs You while its issue is open', () => {
   const rows = unitFailures([
-    desk(6, 'agent', '9', 'failed', { ended_at: '2026-10-29T10:30:00Z' }),
+    desk(6, 'agent', '8', 'failed', { ended_at: '2026-10-29T10:30:00Z' }),
     desk(7, 'chore', 'audit', 'timed-out', { ended_at: '2026-10-29T11:00:00Z' }),
-    desk(8, 'fix', '30', 'lost'),
+    desk(8, 'agent', '10', 'lost'),
     // Its issue closed since, so the failure has nothing left to retry.
     desk(11, 'agent', '44', 'failed'),
     // A merged PR has nothing left to fix.
@@ -151,20 +152,23 @@ test('a unit that failed, timed out, or vanished shows in Needs You while its is
   ], context())
   expect(rows.map(row => [row.key, row.text, row.run, row.number, row.issue, row.state, row.note, row.since,
     row.actions])).toEqual([
-    ['failed-unit-6', 'failed  agent: Issue 9', -6, 30, 9, 'failed', 'agent', '2026-10-29T10:30:00Z',
+    ['failed-unit-6', 'failed  agent: Issue 8', -6, 8, undefined, 'failed', 'agent', '2026-10-29T10:30:00Z',
       ['open', 'retry', 'dismiss']],
     ['failed-unit-7', 'timed out  chores: audit', -7, undefined, undefined, 'timed out', 'chores',
       '2026-10-29T11:00:00Z', ['retry', 'dismiss']],
-    ['failed-unit-8', 'failed  fix: PR for issue 9', -8, 30, 9, 'failed', 'fix', undefined,
+    ['failed-unit-8', 'failed  agent: Issue 10', -8, 10, undefined, 'failed', 'agent', undefined,
       ['open', 'retry', 'dismiss']],
   ])
 })
 
-test('a failed agent run names its issue\'s open review and opens the issue, and one a stopped row carries leaves',
+test('a failed run on an open review gets no row of its own, and neither does one a stopped row carries',
   () => {
   const units = [
-    // Issue 9 has the open review 30, so its run's card reads #9 → #30.
+    // Issue 9 has the open review 30, whose row carries the runs on either.
     desk(6, 'agent', '9', 'timed-out', { ended_at: '2026-10-29T10:30:00Z' }),
+    desk(9, 'fix', '30', 'failed'),
+    desk(10, 'agent', 'pr-30', 'failed'),
+    desk(11, 'fix', '32', 'lost'),
     // Issue 8 has no open review, and no stopped row carries its run.
     desk(7, 'agent', '8', 'failed', { ended_at: '2026-10-29T10:40:00Z' }),
     // Issue 7's stopped row carries its run.
@@ -172,30 +176,63 @@ test('a failed agent run names its issue\'s open review and opens the issue, and
   ]
   expect(unitFailures(units, context(), new Set([8])).map(row => [row.key, row.number, row.issue, row.pr, row.url,
     row.run, row.actions])).toEqual([
-    ['failed-unit-6', 30, 9, true, 'https://example.test/9', -6, ['open', 'retry', 'dismiss']],
     ['failed-unit-7', 8, undefined, undefined, 'https://example.test/8', -7, ['open', 'retry', 'dismiss']],
   ])
 })
 
 test('Retry continues only an agent\'s timed-out run on an issue, which takes up its session again', () => {
   const rows = unitFailures([
-    desk(6, 'agent', '9', 'timed-out'),
+    desk(6, 'agent', '10', 'timed-out'),
     desk(7, 'agent', '7', 'failed'),
     desk(8, 'chore', 'audit', 'timed-out'),
-    desk(9, 'fix', '30', 'timed-out'),
     desk(10, 'agent', 'idea-8', 'timed-out'),
   ], context())
   expect(rows.map(row => [row.key, row.continues])).toEqual([['failed-unit-6', true], ['failed-unit-7', undefined],
-    ['failed-unit-8', undefined], ['failed-unit-9', undefined], ['failed-unit-10', undefined]])
+    ['failed-unit-8', undefined], ['failed-unit-10', undefined]])
+})
+
+test('a review\'s failure is the newest unanswered run on it, by its number or its issue, and no discussion or chore',
+  () => {
+  const { issueOfPr } = context()
+  const at = (hour: number) => ({ ended_at: `2026-10-29T${hour}:00:00Z` })
+  const units = [desk(1, 'fix', '30', 'failed', at(10)), desk(2, 'agent', '9', 'timed-out', at(11)),
+    desk(3, 'agent', 'idea-9', 'failed', at(12)), desk(4, 'chore', '30', 'failed', at(12)),
+    desk(5, 'agent', '30', 'failed', at(12)), desk(6, 'fix', '9', 'failed', at(12))]
+  expect(reviewFailure(units, 30, issueOfPr)?.id).toBe(2)
+  expect(reviewFailure([...units, desk(7, 'agent', '9', 'failed', { ...at(13), answered: true })], 30, issueOfPr)?.id)
+    .toBe(2)
+  expect(reviewFailure([desk(8, 'agent', 'pr-32', 'lost', at(9))], 32, issueOfPr)?.id).toBe(8)
+  expect(reviewFailure([desk(9, 'fix', '30', 'running'), desk(10, 'agent', '9', 'requested')], 30, issueOfPr))
+    .toBeUndefined()
+})
+
+test('a review\'s row leads its note with how its run ended, and offers Log, and Retry for an agent\'s run', () => {
+  const row: Row = { key: 'pr-30', text: 'review  Bend', title: 'Bend', state: 'review', number: 30, pr: true, issue: 9,
+    actions: ['open', 'merge'] }
+  const fold = (kind: string, target: string, status: string, note?: string) => {
+    const folded = withFailure({ ...row, ...(note ? { note } : {}) }, desk(6, kind, target, status, { unit: 'u.service' }))
+    return [folded.text, folded.note, folded.actions, folded.rerun, folded.continues, folded.run, folded.log]
+  }
+  const log = 'journalctl --user -u u.service'
+  expect(withFailure(row, undefined)).toEqual(row)
+  expect(fold('fix', '30', 'failed', 'test failed')).toEqual(['review  Bend  (auto-fix failed: test failed)',
+    'auto-fix failed: test failed', ['open', 'log', 'merge'], undefined, undefined, undefined, log])
+  expect(fold('fix', '30', 'timed-out')[1]).toBe('auto-fix timed out')
+  expect(fold('agent', '9', 'timed-out')).toEqual(['review  Bend  (agent run timed out)', 'agent run timed out',
+    ['open', 'log', 'merge', 'retry'], -6, true, undefined, log])
+  // A run on a review without an issue starts a fresh session, so its button reads Retry.
+  expect(fold('agent', 'pr-30', 'timed-out').slice(1, 5)).toEqual(['agent run timed out',
+    ['open', 'log', 'merge', 'retry'], -6, undefined])
+  expect(fold('agent', '9', 'lost')[1]).toBe('agent run failed')
 })
 
 test('a failed run whose unit the store names copies its journal command, and opens its issue on the page', () => {
   const rows = unitFailures([
-    desk(6, 'agent', '9', 'failed', { unit: 'agent-desk-agent-org-game-9-6.service' }),
+    desk(6, 'agent', '8', 'failed', { unit: 'agent-desk-agent-org-game-8-6.service' }),
     desk(7, 'chore', 'audit', 'timed-out', { unit: 'agent-desk-chore-org-game-audit-7.service' }),
   ], context())
   expect(rows.map(row => [row.key, row.url, row.log, row.actions])).toEqual([
-    ['failed-unit-6', 'https://example.test/9', 'journalctl --user -u agent-desk-agent-org-game-9-6.service',
+    ['failed-unit-6', 'https://example.test/8', 'journalctl --user -u agent-desk-agent-org-game-8-6.service',
       ['open', 'log', 'retry', 'dismiss']],
     ['failed-unit-7', undefined, 'journalctl --user -u agent-desk-chore-org-game-audit-7.service',
       ['log', 'retry', 'dismiss']],
@@ -213,9 +250,9 @@ test('a request waits in Queued by its issue, PR, or chore when no other Queued 
     desk(14, 'chore', 'audit', 'requested'),
   ], context(), new Set([8, 9]))
   expect(rows.map(row => [row.key, row.text, row.number, row.pr, row.note, row.request, row.actions])).toEqual([
-    ['request-9', 'Issue 10  (waits to start)', 10, undefined, 'waits to start', 9, ['open', 'cancel']],
-    ['request-13', 'Hand PR  (waits to start)', 32, true, 'waits to start', 13, ['open', 'cancel']],
-    ['request-14', 'chore: audit  (waits to start)', undefined, undefined, 'waits to start', 14, ['cancel']]])
+    ['request-9', 'Issue 10  (waiting to start)', 10, undefined, 'waiting to start', 9, ['open', 'cancel']],
+    ['request-13', 'Hand PR  (waiting to start)', 32, true, 'waiting to start', 13, ['open', 'cancel']],
+    ['request-14', 'chore: audit  (waiting to start)', undefined, undefined, 'waiting to start', 14, ['cancel']]])
 })
 
 test('Cancel takes the newest agent or fix request that waits on an issue, and none that works', () => {

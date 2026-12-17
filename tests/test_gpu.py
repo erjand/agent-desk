@@ -1,5 +1,6 @@
 """Tests for lib/gpu.sh, which runs a command in one of the machine's GPU slots, against a runtime folder of its own."""
 
+import json
 import os
 import shutil
 import signal
@@ -21,6 +22,24 @@ import store  # noqa: E402
 ROOMY = "Slots past the first open with 7 GB of VRAM free, the default; 15.3 GB free now\n"
 
 
+def held_loop(root, ran, done):
+    """The shell script a held command runs: it touches ran, then polls until done appears or root is gone."""
+    return f'touch "{ran}"; while [ -d "{root}" ] && [ ! -e "{done}" ]; do sleep 0.02; done'
+
+
+def group(pgid):
+    """The processes still running in the process group pgid, leaving out zombies."""
+    pids = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if int(fields[2]) == pgid and fields[0] != "Z":
+            pids.append(int(stat.parent.name))
+    return pids
+
+
 class GpuCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -29,7 +48,8 @@ class GpuCase(unittest.TestCase):
         self.runtime = self.root / "runtime"
         self.runtime.mkdir()
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in ("AGENT_DESK_GPU_SLOTS", "AGENT_DESK_GPU_LONG_WAIT", "AGENT_DESK_RUN")}
+                    if key not in ("AGENT_DESK_GPU_SLOTS", "AGENT_DESK_GPU_LONG_WAIT", "AGENT_DESK_RUN",
+                                   "AGENT_DESK_GPU_GAMES")}
         self.env["XDG_RUNTIME_DIR"] = str(self.runtime)
         # A waiting call tries the slots and reads the VRAM again every tenth of a second, not every second or three.
         self.env["AGENT_DESK_GPU_POLL"] = "0.1"
@@ -38,6 +58,10 @@ class GpuCase(unittest.TestCase):
         self.database = self.root / "state" / "agent-desk" / "desk.sqlite"
         self.setting = self.root / "state" / "agent-desk" / "gpu-slots"
         self.vram_setting = self.root / "state" / "agent-desk" / "gpu-min-free-vram"
+        self.games_setting = self.root / "state" / "agent-desk" / "gpu-games"
+        # The processes file stands in for the machine's processes, so no test sees a game the user plays.
+        self.processes = self.root / "processes"
+        self.env["AGENT_DESK_GPU_GAMES"] = str(self.processes)
         # A fake nvidia-smi stands first on PATH, so no test reads the machine's own card. It starts with 15.3 GB free.
         self.bin = self.root / "bin"
         self.bin.mkdir()
@@ -45,9 +69,12 @@ class GpuCase(unittest.TestCase):
         self.nvidia("1000, 16303\n")
 
     def nvidia(self, output, status=0):
-        """Makes the fake nvidia-smi print output and exit with status, and log its arguments to nvidia.args."""
+        """Makes the fake nvidia-smi print output and exit with status, and log its arguments to nvidia.args. Asked for
+        the apps on the card, it prints the apps file the test writes, and logs nothing."""
         fake = self.bin / "nvidia-smi"
-        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.root}/nvidia.args"\nprintf %s \'{output}\'\nexit {status}\n')
+        apps = f'case "$*" in *--query-compute-apps*) cat "{self.root}/apps" 2>/dev/null; exit 0;; esac\n'
+        fake.write_text(f'#!/bin/sh\n{apps}'
+                        f'echo "$@" >> "{self.root}/nvidia.args"\nprintf %s \'{output}\'\nexit {status}\n')
         fake.chmod(0o755)
 
     def gpu(self, *args, slots=None, cwd=None):
@@ -79,20 +106,26 @@ class GpuCase(unittest.TestCase):
         err = (self.root / f"{name}.err").open("w")
         self.addCleanup(err.close)
         ran, done = self.root / f"{name}.ran", self.root / f"{name}.done"
-        script = f'touch "{ran}"; while [ ! -e "{done}" ]; do sleep 0.02; done'
-        process = subprocess.Popen(["bash", str(GPU), *flags, "--", "sh", "-c", script], cwd=checkout,
-                                   env=self.env_with(slots), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=err)
+        # The process starts a session of its own, so finish can end the command along with the wrapper.
+        process = subprocess.Popen(["bash", str(GPU), *flags, "--", "sh", "-c", held_loop(self.root, ran, done)],
+                                   cwd=checkout, env=self.env_with(slots), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
         self.addCleanup(self.finish, process, done)
         return process
 
-    def finish(self, process, done):
-        done.touch()
+    def finish(self, process, stop, timeout=10):
+        """Touches stop and waits for the process to exit. Then it kills the process's group, which ends a command
+        the process left running and, past the timeout, the process itself. The process must lead its own group."""
+        stop.touch()
         try:
-            process.wait(timeout=10)
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
     def release(self, name, process):
         (self.root / f"{name}.done").touch()
@@ -351,12 +384,12 @@ files = [open(folder / str(n), "w") for n in range(300)]
 for f in files:
     fcntl.flock(f, fcntl.LOCK_EX)
 (folder / "ready").touch()
-while not (folder / "stop").exists():
+while folder.is_dir() and not (folder / "stop").exists():
     for f in files[:100]:
         fcntl.flock(f, fcntl.LOCK_UN)
         fcntl.flock(f, fcntl.LOCK_EX)
 """
-        process = subprocess.Popen([sys.executable, "-I", "-c", script, str(folder)])
+        process = subprocess.Popen([sys.executable, "-I", "-c", script, str(folder)], start_new_session=True)
         self.addCleanup(self.finish, process, stop)
         self.until(ready.exists, f"{folder.name} to lock its files")
 
@@ -672,30 +705,162 @@ class RecordTest(GpuCase):
         self.assertEqual(row["gpu_queued"], 0)
         self.assertEqual(desk.gpu_waits(0), [])
 
-    def test_status_names_the_holders_and_the_day_s_waits_by_checkout(self):
+    def test_status_names_the_holders_and_the_day_s_waits_and_holds_by_checkout(self):
         first = self.hold("first")
         self.until_running("first")
-        self.backdate(first, 3 * 60)
         second = self.hold("second")
         self.until_waiting("second")
         done = self.gpu("status")
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout, f"GPU slots: 1, the default\n{ROOMY}slot 1: first, shared, 3m\n"
-                                      "next in line: second\n"
-                                      "No GPU call waited in the last day.\n")
+        lines = done.stdout.splitlines()
+        self.assertEqual(lines[:2], ["GPU slots: 1, the default", ROOMY.strip()])
+        self.assertRegex(lines[2], r"^slot 1: first, shared, \d+s$")
+        self.assertEqual(lines[3:5], ["next in line: second", "No GPU call waited in the last day."])
+        self.assertRegex(lines[5], r"^GPU held in the last day, \d+ s in all, by checkout:$")
+        self.assertRegex(lines[6], r"^  first: 1 call, \d+ s held, 100%, none exclusive, 1 still held$")
         self.release("first", first)
         self.until_running("second")
         self.release("second", second)
-        done = self.gpu("status")
+        done = self.gpu("status", "--hours", "2")
         lines = done.stdout.splitlines()
         self.assertEqual(lines[:4], ["GPU slots: 1, the default", ROOMY.strip(), "slot 1: free",
-                                     "GPU waits in the last day, by checkout:"])
+                                     "GPU waits in the last 2 hours, by checkout:"])
         self.assertRegex(lines[4], r"^  second: 1 wait, \d+ s queued, longest \d+ s behind first$")
+        self.assertRegex(lines[-1], r"^  second: 1 checkout, \d+ s held, \d+%; queued \d+ s behind first$")
+
+    def test_status_with_json_prints_only_the_waits_and_holds(self):
+        self.assertEqual(self.gpu("--", "true").returncode, 0)
+        done = self.gpu("status", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        data = json.loads(done.stdout)
+        self.assertEqual((data["hours"], data["waits"], [entry["checkout"] for entry in data["held"]["checkouts"]]),
+                         (24, [], [str(self.root)]))
+        for args in (["--hours"], ["--hours", "0"], ["--hours", "x"], ["--days", "2"]):
+            done = self.gpu("status", *args)
+            self.assertEqual(done.returncode, 2, args)
+            self.assertIn("agent-desk gpu status [--hours <n>] [--json]", done.stderr)
 
     def test_a_store_that_refuses_the_record_leaves_the_call_alone(self):
         (self.root / "state").write_text("not a folder")
         done = self.gpu("--", "sh", "-c", "echo out; exit 4")
         self.assertEqual((done.returncode, done.stdout, done.stderr), (4, "out\n", ""))
+
+
+class GameTest(GpuCase):
+    WOW = "C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Wow.exe"
+
+    def apps(self, *paths):
+        """Makes the fake nvidia-smi list the given process paths on the card."""
+        (self.root / "apps").write_text("".join(f"{4000 + i}, {path}\n" for i, path in enumerate(paths)))
+
+    def play(self, *commands):
+        """Makes the given commands the machine's processes."""
+        self.processes.write_text("".join(f"{command}\n" for command in commands))
+
+    def test_exclusive_waits_while_a_wine_game_holds_the_card_and_runs_once_it_exits(self):
+        self.apps("/usr/bin/kwin_wayland", self.WOW)
+        bench = self.hold("bench", "--exclusive")
+        self.until_waiting("bench")
+        self.assertEqual(self.stderr("bench"), "agent-desk gpu: waiting for Wow.exe to exit\n")
+        time.sleep(0.3)
+        self.assertFalse(self.ran("bench"))
+        self.assertRegex(self.gpu("slots").stdout.splitlines()[-1], r"^bench waits for Wow\.exe to exit, \ds$")
+        self.apps("/usr/bin/kwin_wayland")
+        self.until_running("bench")
+        self.assertRegex(self.gpu("slots").stdout.splitlines()[-1], r"^slot 1: bench, exclusive, \ds$")
+        self.release("bench", bench)
+        [call] = self.calls()
+        self.assertEqual(call["held_by"], "Wow.exe")
+        self.assertGreaterEqual(call["got"] - call["asked"], 0.3)
+        self.assertFalse(list((self.runtime / "agent-desk").glob("gpu.game.*")))
+
+    def test_a_proton_game_under_steamapps_counts_and_each_game_is_named(self):
+        self.apps("Z:\\home\\me\\.local\\share\\Steam\\steamapps\\common\\Diablo IV\\Diablo IV.exe", self.WOW,
+                  "/home/me/.local/share/Steam/steamapps/common/Hades/Hades")
+        bench = self.hold("bench", "--exclusive")
+        self.until_waiting("bench")
+        self.assertEqual(self.stderr("bench"), "agent-desk gpu: waiting for Diablo IV.exe, Hades and Wow.exe to exit\n")
+        self.apps()
+        self.until_running("bench")
+        self.release("bench", bench)
+
+    def test_a_launcher_alone_does_not_count(self):
+        self.apps("C:\\Program Files (x86)\\Battle.net\\Battle.net.exe", "C:\\Program Files (x86)\\Steam\\steam.exe",
+                  "/usr/lib/zed/zed-editor")
+        self.play("C:\\Program Files (x86)\\Battle.net\\Battle.net.exe", "/home/me/.local/share/Steam/steam")
+        done = self.gpu("--exclusive", "--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_a_game_on_the_list_counts_as_a_process_whatever_the_card_says(self):
+        self.games_setting.parent.mkdir(parents=True)
+        self.games_setting.write_text("# Games the benchmarks wait for\n\nwow.exe\nfactorio\n")
+        self.play("/usr/bin/kwin_wayland", self.WOW)
+        bench = self.hold("bench", "--exclusive")
+        self.until_waiting("bench")
+        self.assertEqual(self.stderr("bench"), "agent-desk gpu: waiting for Wow.exe to exit\n")
+        # A game that starts as another exits is said again.
+        self.play("/home/me/games/factorio/bin/x64/factorio")
+        self.until(lambda: "factorio" in self.stderr("bench"), "bench to name the next game")
+        self.assertEqual(self.stderr("bench").splitlines()[1], "agent-desk gpu: waiting for factorio to exit")
+        self.play()
+        self.until_running("bench")
+        self.release("bench", bench)
+
+    def test_a_shared_call_does_not_wait_for_games(self):
+        self.apps(self.WOW)
+        done = self.gpu("--", "true")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_a_game_waits_lets_shared_calls_run_and_a_game_started_during_a_slot_wait_sends_exclusive_back(self):
+        first = self.hold("first")
+        self.until_running("first")
+        bench = self.hold("bench", "--exclusive")
+        self.until_waiting("bench")
+        self.apps(self.WOW)
+        self.release("first", first)
+        self.until(lambda: "Wow.exe" in self.stderr("bench"), "bench to wait for the game")
+        self.assertEqual(self.stderr("bench"), "agent-desk gpu: waiting for the GPU slot, held by: first\n"
+                                               "agent-desk gpu: waiting for Wow.exe to exit\n")
+        # While bench waits for the game, it holds neither the queue nor the slot, so a shared call runs.
+        late = self.hold("late")
+        self.until_running("late")
+        self.assertFalse(self.ran("bench"))
+        self.release("late", late)
+        self.apps()
+        self.until_running("bench")
+        self.release("bench", bench)
+
+    def test_a_long_game_wait_says_so_again(self):
+        self.env["AGENT_DESK_GPU_LONG_WAIT"] = "1"
+        self.apps(self.WOW)
+        bench = self.hold("bench", "--exclusive")
+        self.until(lambda: "still waiting" in self.stderr("bench"), "bench to say it still waits")
+        self.assertRegex(self.stderr("bench").splitlines()[1],
+                         r"^agent-desk gpu: still waiting for Wow\.exe to exit after \ds$")
+        self.apps()
+        self.until_running("bench")
+        self.release("bench", bench)
+
+
+class CleanupTest(GpuCase):
+    def test_a_call_that_outlives_the_wait_is_killed_with_its_command(self):
+        process = self.hold("stuck")
+        self.until_running("stuck")
+        self.assertGreaterEqual(len(group(process.pid)), 2)
+        # A stop file the command never reads stands in for a done file touched too late on a busy machine.
+        self.finish(process, self.root / "ignored", timeout=0.1)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.until(lambda: not group(process.pid), "the call's processes to end")
+
+    def test_a_held_loop_ends_once_its_folder_is_gone(self):
+        folder = self.root / "loop"
+        folder.mkdir()
+        ran = folder / "ran"
+        process = subprocess.Popen(["sh", "-c", held_loop(folder, ran, folder / "done")], start_new_session=True)
+        self.addCleanup(self.finish, process, self.root / "loop.stop")
+        self.until(ran.exists, "the loop to start")
+        shutil.rmtree(folder)
+        self.assertEqual(process.wait(timeout=10), 0)
 
 
 if __name__ == "__main__":

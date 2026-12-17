@@ -14,12 +14,15 @@ these steps in order, printing each, and stops at the first failure with the ste
    a `project-renamed` event naming both, in one transaction.
 2. files: moves the project's files in the state folder that carry its `<owner>__<repo>` name: its folders in
    `chores/`, `checks/`, and `assets/`, and its files and locks in `fixes/`, `merges/`, and `pushes/`.
-3. hold: renames the project's mode and slot overrides in hold.json and its Manual picks (`owner/repo#n`), and its
+3. worktrees: moves each kept check worktree under ~/.cache/agent-desk/checks/, `<owner>__<repo>-slot-<n>`, with its
+   `.lock` and `.set-up` files, to the new name's, and runs `git worktree repair` in it so git's record follows, which
+   lets the next check in the slot reuse the worktree and its copies of the seeds.
+4. hold: renames the project's mode and slot overrides in hold.json and its Manual picks (`owner/repo#n`), and its
    queued chores in chore-repeat.json.
-4. projects: changes the project's line in ~/.config/agent-desk/projects.
-5. remote: points the main checkout's `origin` at the new name with `git remote set-url` when it is a host address
+5. projects: changes the project's line in ~/.config/agent-desk/projects.
+6. remote: points the main checkout's `origin` at the new name with `git remote set-url` when it is a host address
    naming the old name, so the checkout and its worktrees resolve to the new name at once. A path, or no origin, stays.
-6. backup: moves the backup repository's `<owner>/<repo>/` folder to the new name with `git mv` and commits the move.
+7. backup: moves the backup repository's `<owner>/<repo>/` folder to the new name with `git mv` and commits the move.
    A file a backup already wrote under the new name replaces the old one, since that backup read the renamed store.
 
 `boards/` is keyed by the checkout's path and `claims/` by process, so they stay. The history in usage.tsv and
@@ -32,6 +35,7 @@ step it would take, and changes nothing.
 """
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -40,12 +44,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backup  # noqa: E402
+import checks  # noqa: E402
 import chore_repeat  # noqa: E402
 import cutover  # noqa: E402
 import hold  # noqa: E402
 import project_steps  # noqa: E402
 import store  # noqa: E402
-from project_steps import Failed, listed, project_tables, rows_of, state_paths  # noqa: E402
+from project_steps import Failed, listed, project_tables, rows_of, slot_parts, state_paths  # noqa: E402
 # A host address, as `repo_here` in lib/store.py reads one: the part before owner/repo, owner/repo, and any `.git`.
 HOST_URL = re.compile(r"((?:[^/:@]+@[^:]+:|[a-z+]+://[^/]+/))(.+?)((?:\.git)?/?)")
 USAGE = "agent-desk project rename [--dry-run] <old owner/repo> <new owner/repo>"
@@ -95,6 +100,28 @@ def move(old, new):
     raise OSError(f"both {old} and {new} exist and differ. Keep the one you want at {new}, delete {old}, and rerun.")
 
 
+def move_slot(old, new):
+    """
+    Moves a check slot's worktree, lock file, and set-up mark, as `checks.slot_files` lists them, to the new name's, and
+    points git's record of the worktree at its new folder. A worktree git can't repair moves back, so a rerun finds it
+    under the old name. Raises OSError on a worktree at both names.
+    """
+    (work, *marks), (target, *targets) = old, new
+    if os.path.lexists(work):
+        if os.path.lexists(target):
+            raise OSError(f"both {work} and {target} exist. Delete the one you don't want and rerun.")
+        work.rename(target)
+        # A worktree whose repository is gone has no record to repair.
+        if checks.common_dir(target):
+            done = checks.git(target, "worktree", "repair")
+            if done.returncode != 0:
+                target.rename(work)
+                raise OSError(f"git worktree repair failed in {target}: {done.stderr.strip()}")
+    for mark, moved in zip(marks, targets):
+        if mark.exists():
+            move(mark, moved)
+
+
 class Rename(project_steps.Steps):
     """One project's rename, which prints each step and what it changed."""
 
@@ -107,6 +134,7 @@ class Rename(project_steps.Steps):
         self.step("check", self.check)
         self.step("store", self.rename_store)
         self.step("files", self.move_files)
+        self.step("worktrees", self.move_slots)
         self.step("hold", self.rename_modes)
         self.step("projects", self.rename_line)
         self.step("remote", self.point_remote)
@@ -173,6 +201,15 @@ class Rename(project_steps.Steps):
             where = old.relative_to(store.STATE)
             self.change(f"move {where} to {new.relative_to(store.STATE)}",
                         f"Moved {where} to {new.relative_to(store.STATE)}", lambda old=old, new=new: move(old, new))
+
+    def move_slots(self):
+        numbers = checks.slots(self.old)
+        if not numbers:
+            self.note(f"Done: {checks.WORK} holds no check slot of {self.old}.")
+        for slot in numbers:
+            old, new = checks.slot_files(self.old, slot), checks.slot_files(self.new, slot)
+            what = f"check slot {slot}'s {slot_parts(old)} from {old[0].name} to {new[0].name} in {checks.WORK}"
+            self.change(f"move {what}", f"Moved {what}", lambda old=old, new=new: move_slot(old, new))
 
     def rename_modes(self):
         if self.dry_run:

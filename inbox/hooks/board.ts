@@ -1,14 +1,14 @@
 // The inbox's board: what it reads from the local store and this machine. The Claude Code pane (register.tsx) and the
 // web inbox (../../web/server.ts) both draw it, each through a Host of its own, so this file and the modules beside it
 // import nothing from either: no Claude Code module and no Node module.
-import type { Board, Chore, Row, RowAction } from '../types'
-import { behindNote, checksPassed, dismissedRuns, failingNote } from './actions.ts'
+import type { Board, Chore, MergePlace, Row, RowAction } from '../types'
+import { behindNote, checksPassed, dismissedRuns, failingNote, ranOutOfTime } from './actions.ts'
 import { fixingRow, mergingRow, withListMoves, withOrderMoves } from './moves.ts'
 import { finishedLast, localSessionOf, resumeOf, startedSince, workedHere } from './notes.ts'
 import { readStore, run } from './run.ts'
 import { branchIssues, checkRows, continues, type DeskRun, deskRuns, endedAs, lastFailure, logOf, mergeWait, queuedWait,
-  runningChecks, slotCounts, stallNote, stopAsk, timeLeft, unitFailures, unitRequests, unitRows, waitingChecks,
-  waitingRequests } from './units.ts'
+  reviewFailure, runningChecks, slotCounts, stallNote, stopAsk, timeLeft, unitFailures, unitRequests, unitRows,
+  waitingChecks, waitingRequests, withFailure } from './units.ts'
 
 // The workflow states of an issue the person queued for an agent, or that an agent works or waits to work.
 const AGENT_STATES = new Set(['queued', 'in-progress', 'waiting'])
@@ -17,11 +17,12 @@ const AGENT_STATES = new Set(['queued', 'in-progress', 'waiting'])
  * A check of a review's head, as the store's `checks` table holds it: `test`, or `merge` or `setup` when that step
  * failed, with its status (`queued`, `running`, `passed`, `failed`, `timed-out`, or `lost`), its log, when it
  * started and ended, the base and the base's commit it merged, whether the dispatcher queued it as a re-check after
- * the base moved, and for a ready review's passed check, how many merges its base took since.
+ * the base moved, for a ready review's passed check, how many merges its base took since, and for one that reached its
+ * time limit before a test failed, how many of its head's checks did in a row.
  */
 export type Check = { name: string; status: string; attempt?: number; log?: string | null
   startedAt?: string | null; endedAt?: string | null; base?: string | null; baseSha?: string | null
-  recheck?: boolean; behind?: number }
+  recheck?: boolean; behind?: number; timeouts?: number }
 
 /**
  * An open issue as `agent-desk board --json` gives it: its workflow state, the labels that group it, its blockers, how
@@ -253,14 +254,14 @@ function clockOf(stamp: number): string {
  * The board as the local store and this machine show it now, every failed run included. One `agent-desk board --json`
  * reads it all, and asks GitHub nothing: the merge queue, the automatic fixes, and the failed checks' write-ups move on
  * from the timers `agent-desk chores on` starts, and the board shows what they last saved. Beyond that one command, a
- * refresh runs `lib/failures.py log` once for each failed check's log it hasn't read before, and `ps` for each issue a
+ * refresh runs `lib/failures.py first` once for each failed check's log it hasn't read before, and `ps` for each issue a
  * session on this machine claimed with `agent-desk start`.
  */
 async function readBoard(host: Host, project: Project): Promise<Board> {
   const now = await host.now()
   const read = await readStore(host, project)
   if (read === null) {
-    return emptyBoard(clockOf(now), "agent-desk couldn't read the local store; run `agent-desk board` in the "
+    return emptyBoard(clockOf(now), "agent-desk couldn't read the local store. Run `agent-desk board` in the "
       + "project's checkout to see why.")
   }
   const mergeQueue = mergeQueueOf(read.queue)
@@ -322,9 +323,18 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
 
   const ready = prs.filter(pr => !pr.isDraft)
   const readyHeads = new Set(ready.map(pr => pr.headRefName))
+  // An issue outside queued and waiting with a place in the start order holds it while its follow-up or discussion
+  // waits, as lib/store.py gives it one, so it shows in Queued alone until the request starts or ends.
+  const asking = (issue: Issue | undefined) => issue?.position !== undefined && issue.status !== 'queued'
+    && issue.status !== 'waiting'
+  // The issues Queued lists in the start order: the queued and waiting ones, and those a waiting request holds a place
+  // for.
+  const inStartOrder = (issue: Issue | undefined) => issue?.status === 'queued' || issue?.status === 'waiting'
+    || asking(issue)
   // Ideas and Backlog hold their issues apart from the work to decide or queue soon.
   const parked = (issue: Issue) => isIdea(names(issue), issue.status) || isBacklog(names(issue), issue.status)
-  const undecided = issues.filter(issue => issue.status === 'needs-design' && !parked(issue)).sort(byListOrder)
+  const undecided = issues.filter(issue => issue.status === 'needs-design' && !parked(issue) && !asking(issue))
+    .sort(byListOrder)
   const design: Row[] = undecided.map(issue => ({
     key: `decide-${issue.number}`, text: issue.title, number: issue.number, url: issue.url, title: issue.title,
     actions: ['open', 'designed', 'close'] as RowAction[] }))
@@ -337,8 +347,11 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   const reviewing = ready.filter(pr => !sentBack(pr) && !merging.has(pr.number))
   const failing = new Map(await Promise.all(reviewing.map(async pr =>
     [pr.number, await failingNote(host, project, pr)] as const)))
+  // A failed agent or fix run on an open review shows on the review's row, never on one of its own.
+  const failureOf = (pr: Pr) => reviewFailure(units, pr.number, issueOfPr)
   const needs: Row[] = [
-    // A failing PR can't merge, so an agent branch's PR gets Fix alone. One that conflicts with main can still join the
+    // A failing PR can't merge, so an agent branch's PR gets Fix alone. One whose check ran out of time with no failed
+    // test gets Merge too, since the merge queue checks it again. One that conflicts with main can still join the
     // merge queue, which has an agent fix its conflicts when its turn comes; Fix does so sooner. The note says when
     // the automatic fix starts, or the failing check's first error. A PR that left the queue says why until a push to
     // its branch, such as an agent's fix, answers it.
@@ -346,15 +359,17 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
       const conflicts = pr.mergeable === 'CONFLICTING'
       const failed = failing.get(pr.number)
       const agent = agentWork(pr) !== undefined
-      const actions: RowAction[] = !conflicts && !failed ? ['open', 'merge'] : !agent ? ['open']
-        : failed ? ['open', 'fix'] : ['open', 'merge', 'fix']
+      const merges = (agent || !conflicts) && (!failed || ranOutOfTime(pr.checks))
+      const actions: RowAction[] = ['open', ...(merges ? ['merge' as const] : []),
+        ...(agent && (conflicts || failed) ? ['fix' as const] : [])]
       const state = conflicts ? 'conflicts' : failed ? 'failing' : 'review'
       const dropped = leftQueue.get(pr.number)
       const answered = dropped?.head != null && dropped.head !== pr.headRefOid
       const why = dropped === undefined || answered ? undefined : `left the merge queue: ${dropped.reason}`
       const note = (conflicts ? fixPlan.get(pr.number) : failed) ?? why ?? behindNote(pr.checks)
-      return { key: `pr-${pr.number}`, text: `${state}  ${pr.title}${note ? `  (${note})` : ''}`, ...prRef(pr),
-        url: pr.url, actions, title: pr.title, state, ...(note ? { note } : {}), since: pr.createdAt }
+      return withFailure({ key: `pr-${pr.number}`, text: `${state}  ${pr.title}${note ? `  (${note})` : ''}`,
+        ...prRef(pr), url: pr.url, actions, title: pr.title, state, ...(note ? { note } : {}), since: pr.createdAt },
+      failureOf(pr))
     }),
   ]
 
@@ -387,43 +402,55 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
       ...workRef(issue.number), runner: 'local', state: 'working', title: issue.title,
       actions: ['open'] as RowAction[] }] : []))
   // A finished agent's draft PR shows for the person to read, without Resume. Failing checks, or a head that conflicts
-  // with main, add Fix; passing ones add Ready, since a check may have waited for a slot until the agent finished. A
-  // draft that fails a check and conflicts too shows the failed check's error, and its Fix asks for both.
+  // with its base, add Fix; passing ones add Ready, since a check may have waited for a slot until the agent finished.
+  // A draft that fails a check and conflicts too shows the failed check's error, and its Fix asks for both.
   const drafts = new Map(prs.filter(pr => pr.isDraft).map(pr => [pr.headRefName, pr]))
+  const draftRow = async (draft: Pr): Promise<Row> => {
+    const conflicts = draft.mergeable === 'CONFLICTING'
+    const note = await failingNote(host, project, draft)
+      ?? (conflicts ? `conflicts with ${draft.baseRefName ?? 'main'}` : undefined)
+    const actions: RowAction[] = note ? agentWork(draft) === undefined ? ['open'] : ['open', 'fix']
+      : checksPassed(draft.checks) ? ['open', 'undraft'] : ['open']
+    return withFailure({ key: `draft-${draft.number}`, text: `draft  ${draft.title}${note ? `  (${note})` : ''}`,
+      ...prRef(draft), url: draft.url, title: draft.title, state: 'draft', ...(note ? { note } : {}),
+      ...(conflicts ? { conflicts } : {}), since: draft.createdAt, actions }, failureOf(draft))
+  }
   const finished = stalled.map((issue, index) => (!live[index] && finishedLast(notes[index] ?? [])
     ? drafts.get(`agent/issue-${issue.number}`) : undefined))
-  const draftFailing = await Promise.all(finished.map(pr => (pr ? failingNote(host, project, pr) : undefined)))
+  const finishedRows = await Promise.all(finished.map(pr => (pr ? draftRow(pr) : undefined)))
   const stoppedIssues: Row[] = stalled.flatMap((issue, index) => {
     if (live[index]) {
       return []
     }
-    const draft = finished[index]
+    const draft = finishedRows[index]
     if (draft) {
-      const conflicts = draft.mergeable === 'CONFLICTING'
-      const note = draftFailing[index] ?? (conflicts ? 'conflicts with main' : undefined)
-      const actions: RowAction[] = note ? ['open', 'fix'] : checksPassed(draft.checks) ? ['open', 'undraft'] : ['open']
-      return [{ key: `draft-${draft.number}`, text: `draft  ${draft.title}${note ? `  (${note})` : ''}`,
-        ...prRef(draft), url: draft.url, title: draft.title, state: 'draft', ...(note ? { note } : {}),
-        ...(conflicts ? { conflicts } : {}), since: draft.createdAt, actions }]
+      return [draft]
     }
     // Continue asks again for the issue's newest failed agent run that no agent went on from, or else starts a fresh
     // run. The row stands for that run too: it says how the run ended, offers its Log, and waits from its end, which a
-    // later edit to the issue, such as another agent's comment, leaves alone.
+    // later edit to the issue, such as another agent's comment, leaves alone. It names the issue's unfinished draft,
+    // as Working's row does.
     const resume = resumeOf(notes[index] ?? [])
     const failure = lastFailure(units, issue.number, ended => startedSince(commentsOf(issue), ended))
     const ended = failure && endedAs(failure)
     const log = failure && logOf(failure)
     return [{ key: `stopped-${issue.number}`, text: `stopped  ${issue.title}${ended ? `  (${ended})` : ''}`,
-      number: issue.number, url: issue.url, resume, title: issue.title, state: 'stopped',
+      url: issue.url, ...workRef(issue.number), resume, title: issue.title, state: 'stopped',
       ...(failure ? { rerun: -failure.id, note: ended, ...(continues(failure) ? { continues: true } : {}) } : {}),
       ...(log ? { log } : {}), since: failure?.ended_at ?? issue.updatedAt,
       actions: ['open', ...(log ? ['log'] : []), ...(resume ? ['resume'] : []), 'restart', 'close'] as RowAction[] }]
   })
-  // A failed run that a stopped row stands for shows only there, so Needs You lists its issue once. On an issue with an
-  // open review the run keeps its own row, which names the review, so the web page leaves the review's card in place.
-  const covered = new Set(stoppedIssues.flatMap(row => (row.rerun === undefined
-    || reviewOf.has(row.number ?? Number.NaN) ? [] : [-row.rerun])))
-  needs.push(...unitFailures(units, unitContext, covered), ...stoppedIssues)
+  // A failed run that a stopped row stands for shows only there, so Needs You lists its issue once.
+  const covered = new Set(stoppedIssues.flatMap(row => (row.rerun === undefined ? [] : [-row.rerun])))
+  // A draft whose issue no row above stands for, such as a chore's, shows only while a failed run on it is unanswered.
+  const idleNumbers = new Set(idle.map(issue => issue.number))
+  const failedDrafts = prs.filter(pr => {
+    const issue = agentIssue(pr.headRefName) ?? Number.NaN
+    return pr.isDraft && failureOf(pr) !== undefined && !sentBack(pr) && !merging.has(pr.number)
+      && !idleNumbers.has(issue) && !inStartOrder(byNumber.get(issue))
+  })
+  needs.push(...unitFailures(units, unitContext, covered), ...stoppedIssues,
+    ...await Promise.all(failedDrafts.map(draftRow)))
   needs.push(...idle.flatMap((issue, index) => (stacks[index]?.merged
     ? [{ key: `stacked-${issue.number}`, text: `merged  ${issue.title}  (with PR #${stacks[index]?.pr})`,
       number: issue.number, url: issue.url, title: issue.title, state: 'merged', note: `with PR #${stacks[index]?.pr}`,
@@ -441,7 +468,7 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   const picked = (number: number) => picks !== null && !unstarted(number)
   const waitsForStart = (issue: Issue) => picks?.held === false && unstarted(issue.number)
   const startNote = (number: number) => (picks === null ? undefined : unstarted(number)
-    ? (picks.held ? undefined : 'waits for Start') : picks.held ? 'starts on Resume' : undefined)
+    ? (picks.held ? undefined : 'waiting for you to press Start') : picks.held ? 'starts when you press Resume' : undefined)
   // What a waiting serial issue waits on: the lowest in-progress issue that shares one of its serial groups, or else
   // the first queued one in the project's start order, or undefined for none. A holder whose agent finished keeps the
   // slot until its PR merges, so the wait is on the person's review. In Manual, a queued issue that waits for Start
@@ -458,7 +485,7 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
       return holderPr ? `#${holder.number}'s PR #${holderPr.number}` : `#${holder.number}`
     }
     const queued = ahead('queued')
-    return queued && (waitsForStart(queued) ? `#${queued.number}, which waits for Start` : `#${queued.number}`)
+    return queued && (waitsForStart(queued) ? `#${queued.number}, which waits for you to press Start` : `#${queued.number}`)
   }
   const serialIssue = (issue: Issue) => serialGroups(names(issue)).size > 0
   const startActions = (number: number, rest: RowAction[] = []) =>
@@ -485,8 +512,8 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
     const pick = issue !== undefined && held.some(one => one.labelled) ? issue.number : undefined
     const starts = held.filter(one => !one.labelled || pick === undefined).map(one => one.id)
     const waits = held.length > 0
-    const said = waits ? (picks.held ? undefined : 'waits for Start')
-      : picks.held && requests.length > 0 ? 'starts on Resume' : undefined
+    const said = waits ? (picks.held ? undefined : 'waiting for you to press Start')
+      : picks.held && requests.length > 0 ? 'starts when you press Resume' : undefined
     const start = { ...(pick === undefined ? {} : { pick }), ...(starts.length > 0 ? { starts } : {}) }
     const cancel = row.request === undefined ? [] : ['cancel'] as RowAction[]
     if (issue !== undefined && freshStart(row.request)) {
@@ -495,7 +522,7 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
         ...(said ? { note: said } : {}), ...start,
         actions: ['open', ...(waits ? ['start'] : []), ...cancel] as RowAction[] }
     }
-    const note = [row.note === 'waits to start' && said ? undefined : row.note, said].filter(Boolean).join('; ')
+    const note = [row.note === 'waiting to start' && said ? undefined : row.note, said].filter(Boolean).join('; ')
     const { note: _note, ...rest } = row
     return { ...rest, text: `${row.title ?? row.text}${note ? `  (${note})` : ''}`, ...(note ? { note } : {}),
       ...start, actions: waits ? [...row.actions.filter(one => one === 'open'), 'start',
@@ -520,9 +547,9 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   }
   const queuedRow = (issue: Issue): Row => {
     const own = issueNote(issue, startNote)
-    const note = [picked(issue.number) ? 'picked' : undefined, own].filter(Boolean).join('; ') || undefined
+    const note = [picked(issue.number) ? 'you pressed Start' : undefined, own].filter(Boolean).join('; ') || undefined
     const unpicked = picked(issue.number)
-      ? { unpicked: issueNote(issue, () => (picks?.held ? undefined : 'waits for Start')) ?? '' } : {}
+      ? { unpicked: issueNote(issue, () => (picks?.held ? undefined : 'waiting for you to press Start')) ?? '' } : {}
     const serial = issue.status === 'queued' || serialIssue(issue)
     return { key: `${issue.status === 'queued' ? 'queued' : 'waiting'}-${issue.number}`,
       text: note ? `${issue.title}  (${note})` : issue.title, number: issue.number, url: issue.url, title: issue.title,
@@ -532,18 +559,19 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   // issues: an in-flight issue's row, going back to its PR or fixing conflicts, and a ready review's. Cancel ends the
   // newest request that waits on the issue, and leaves the run that works it alone. An issue whose PR's comment the
   // dispatcher hasn't answered has no request yet, so no Cancel, and its row follows the others. One whose draft
-  // conflicts with main goes back to fix the conflicts.
+  // conflicts with its base goes back to fix the conflicts.
   const followUps = [
     ...inFlight.filter(issue => agentQueued.has(issue.number)).map(issue => {
       const asked = waitingRequests(units, issue.number, issueOfPr)
       const request = asked.at(-1)?.id
       const note = drafts.get(`agent/issue-${issue.number}`)?.mergeable === 'CONFLICTING' ? 'fixing conflicts'
-        : 'back to its PR'
+        : 'going back to its PR'
       return { asked, row: withStart({ key: `rerun-${issue.number}`, text: `${issue.title}  (${note})`, url: issue.url,
         ...workRef(issue.number), title: issue.title, note, request,
         actions: (request === undefined ? ['open'] : ['open', 'cancel']) as RowAction[] }, issue) }
     }),
-    ...ready.filter(pr => agentQueued.has(agentWork(pr) ?? Number.NaN)).map(pr => {
+    ...ready.filter(pr => agentQueued.has(agentWork(pr) ?? Number.NaN)
+      && !asking(byNumber.get(agentWork(pr) ?? Number.NaN))).map(pr => {
       const asked = waitingRequests(units, agentWork(pr) ?? Number.NaN, issueOfPr)
       const request = asked.at(-1)?.id
       const row = fixingRow(pr.title, pr.mergeable === 'CONFLICTING', { ...prRef(pr), url: pr.url })
@@ -552,13 +580,28 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
       byNumber.get(agentIssue(pr.headRefName) ?? Number.NaN), asked) }
     }),
   ].sort((a, b) => (a.asked[0]?.id ?? Infinity) - (b.asked[0]?.id ?? Infinity)).map(one => one.row)
-  // The queued and waiting issues follow in the project's start order, each with Move Up, Move Down, Move to Top, and
-  // Move to Bottom as its place among them allows. Start on one picks the issue, and any other request of it that
-  // waits for Start.
-  const ordered = issues.filter(issue => issue.status === 'queued' || issue.status === 'waiting').sort(byStartOrder)
+  // An issue whose follow-up or discussion holds its place reads as the request's own row would, with Cancel for its
+  // newest request, and Resume while the issue is on hold.
+  const askedRow = (issue: Issue): Row => {
+    const asked = waitingRequests(units, issue.number, issueOfPr)
+    const request = asked.at(-1)?.id
+    const actions: RowAction[] = request === undefined ? ['open']
+      : asked.some(one => one.gate === 'hold') ? ['open', 'unpause', 'cancel'] : ['open', 'cancel']
+    return withStart({ key: `asked-${issue.number}`, text: `${issue.title}  (waiting to start)`, number: issue.number,
+      url: issue.url, title: issue.title, note: 'waiting to start', ...(request === undefined ? {} : { request }),
+      actions }, issue, asked)
+  }
+  // The issues in the start order follow in it, each with Move Up, Move Down, Move to Top, and Move to Bottom as its
+  // place among them allows. Start on a queued or waiting one picks the issue, and any other request of it that waits
+  // for Start.
+  const ordered = issues.filter(inStartOrder).sort(byStartOrder)
   const queued: Row[] = [
     ...followUps,
     ...ordered.map((issue, index) => {
+      if (asking(issue)) {
+        const row = askedRow(issue)
+        return { ...row, actions: withOrderMoves(row.actions, index, ordered.length) }
+      }
       const row = queuedRow(issue)
       const starts = waitingRequests(units, issue.number, issueOfPr)
         .filter(one => !one.labelled && !requestPicked(one)).map(one => one.id)
@@ -580,7 +623,8 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   // Open lists the issues free to start in the list order. Blocked lists the parked ones in the list order, with why
   // each waits, then the ones waiting on a stacked PR's base. Each issue in the list order gets Move Up, Move Down,
   // Move to Top, and Move to Bottom as its place in its section allows, and those waiting on a base get none.
-  const free = issues.filter(issue => (issue.status === 'open' || issue.status === 'on-hold') && !parked(issue))
+  const free = issues.filter(issue => (issue.status === 'open' || issue.status === 'on-hold') && !parked(issue)
+    && !asking(issue))
     .sort(byListOrder)
     .map(issue => ({ issue, held: heldBy(issue.status, issue.blockedBy) }))
   const next: Row[] = free.filter(({ held }) => held === null).map(({ issue }) => ({ key: `next-${issue.number}`,
@@ -597,11 +641,12 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   ...stackWaits]
 
   // Move to Open takes the idea label off.
-  const thoughts = issues.filter(issue => isIdea(names(issue), issue.status)).sort(byListOrder)
+  const thoughts = issues.filter(issue => isIdea(names(issue), issue.status) && !asking(issue)).sort(byListOrder)
   const ideas: Row[] = thoughts.map(issue => ({ key: `idea-${issue.number}`,
     text: issue.title, number: issue.number, url: issue.url, title: issue.title,
     actions: ['open', 'to-open', 'close'] as RowAction[] }))
-  const later: Row[] = issues.filter(issue => isBacklog(names(issue), issue.status)).sort(byListOrder)
+  const later: Row[] = issues.filter(issue => isBacklog(names(issue), issue.status) && !asking(issue))
+    .sort(byListOrder)
     .map(issue => ({ key: `backlog-${issue.number}`, text: issue.title, number: issue.number, url: issue.url,
       title: issue.title, actions: ['open', 'to-open', 'close'] as RowAction[] }))
 
@@ -611,14 +656,21 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   const heldChecks = waitingChecks(read.waitingChecks)
   // A review the queue stopped on uncommitted changes says which files and where, and the stop leads Needs You. One
   // whose queue waits on an auto-fix or a branch check the dispatcher holds says why it is held.
-  const mergingRows: Row[] = [...mergeQueue.queue.flatMap(({ pr: number, note, stopped }) => {
+  // A review set aside on its own worktree merges after the rest, so it takes a key with no place to move from.
+  const lined = mergeQueue.queue.filter(one => queuedPrs.has(one.pr))
+  const mergingRows: Row[] = [...lined.flatMap(({ pr: number, note, state, since, stopped, check, aside }, index) => {
     const pr = queuedPrs.get(number)
     const stop = stopOf(stopped)
-    return pr ? [mergingRow(pr.title, stop ? `${stop.files} uncommitted in ${stop.where}`
-      : mergeWait(note, number, pr.headRefName, units, heldChecks), { ...prRef(pr), url: pr.url },
-    stop ? 'stopped' : undefined)] : []
+    const said = stop ? `${stop.files} uncommitted in ${stop.where}`
+      : mergeNote(mergeWait(note, number, pr?.headRefName, units, heldChecks), check, now, pr?.checks)
+    const place: MergePlace = { rank: index + 1, state: state === 'merging' ? 'merging' : 'waiting',
+      ...(typeof since === 'number' ? { since: new Date(since * 1000).toISOString() } : {}),
+      ...(stop ? {} : progressOf(check, now)) }
+    return pr ? [{ ...mergingRow(pr.title, said, { ...prRef(pr), url: pr.url }, place, stop ? 'stopped' : undefined),
+      ...(aside ? { key: `aside-${number}` } : {}),
+      ...(place.since ? { time: spanOf(now - Date.parse(place.since)) } : {}) }] : []
   }), ...(origin ? [origin] : [])]
-  const stopped = stoppedRow(mergeQueue)
+  const stopped = [stoppedRow(mergeQueue), syncRow(mergeQueue)].filter(row => row !== null)
   const recent: Row[] = merged.sort((a, b) => b.mergedAt.localeCompare(a.mergedAt))
     .map(pr => ({ key: `merged-${pr.number}`, text: pr.title, time: when(pr.mergedAt, zone),
       ...prRef(pr), url: pr.url, title: pr.title, since: pr.mergedAt, actions: ['open'] as RowAction[] }))
@@ -634,8 +686,9 @@ async function readBoard(host: Host, project: Project): Promise<Board> {
   const checks = runningChecks(read.checks)
   return { at: clock, runners: tagged([...unitRows(units, unitContext), ...local]),
     slots: slotCounts(read.slots, units, checks), checks: tagged(checkRows(checks, unitContext)),
-    needs: tagged(stopped ? [stopped, ...needs] : needs),
-    merging: tagged(mergingRows), design: tagged(withListMoves(design)), designTotal: undecided.length,
+    needs: tagged([...stopped, ...needs]),
+    merging: tagged(withListMoves(mergingRows)), design: tagged(withListMoves(design)),
+    designTotal: undecided.length,
     queued: tagged(queuedRows), next: tagged(withListMoves(next)), blocked: tagged(withListMoves(blocked)),
     backlog: tagged(withListMoves(later)), ideas: tagged(withListMoves(ideas)),
     merged: recent,
@@ -698,13 +751,28 @@ type PushState = { state: string; error?: string; retryIn?: number; pushedAt?: n
 type BranchPushes = { pushed: number; waiting: number; pushedAt?: number; failed?: string[]; error?: string }
 
 /**
- * The merge queue as lib/merges.py last saved it: each queued PR, with the stop that holds it when the queue stopped
- * on uncommitted changes to land it, why each PR that left it left and the head it had then, how many commits main
- * holds that origin's main lacks, the push queue's state, and its agent branches.
+ * The merge queue as lib/merges.py last saved it: each queued PR, with the stop that holds it when the queue stopped on
+ * uncommitted changes to land it, whether it merges or waits and since when, and how its check runs or waits, why each
+ * PR that left it left and the head it had then, how many commits main holds that origin's main lacks, the push queue's
+ * state, and its agent branches. `sync` is the sync in the main checkout that holds the queue and the checks, as
+ * lib/landing.py's sync_hold and hold_said give it: `running`, or `failed` until a later sync passes or the person
+ * resumes the queue.
  */
-type MergeQueue = { queue: { pr: number; note: string; stopped?: QueueStop }[]
+type MergeQueue = { queue: { pr: number; note: string; state?: string; since?: number; stopped?: QueueStop
+  check?: QueueCheck; aside?: boolean }[]
   dropped: { pr: number; reason: string; head?: string | null }[]; ahead: number; push: PushState | null
-  agentBranches?: BranchPushes | null }
+  agentBranches?: BranchPushes | null; sync?: SyncHold | null }
+
+/**
+ * How a queued PR's check goes, as lib/check_slots.py's describe gives it. One that runs has when
+ * it began and its project's usual check time, in seconds, and how many of its tests ran. One that waits has its place
+ * in line for a check slot.
+ */
+type QueueCheck = { state: 'running'; since: number; late: boolean; usual?: number; done?: number
+  total?: number; attempt?: number } | { state: 'queued'; place: number; of: number }
+
+/** The sync that holds the merge queue and the checks: its state and the line that says so. */
+type SyncHold = { state: 'running' | 'failed'; text: string }
 
 /**
  * Where the merge queue stopped on uncommitted changes, as lib/merges.py's stop_of words it: "the main checkout" or a
@@ -738,13 +806,79 @@ export function stoppedRow(queue: MergeQueue): Row | null {
     first.stop.files}, which ${which}. Commit, stash, or undo them.`, notice: 'warning', actions: [] }
 }
 
+/**
+ * Needs You's row for a sync in the main checkout that failed: the command, where its output went, and what clears
+ * it. The web page shows it among its header's notices; null unless a failed sync holds the queue.
+ */
+export function syncRow(queue: MergeQueue): Row | null {
+  return queue.sync?.state === 'failed'
+    ? { key: 'merge-sync', text: queue.sync.text, notice: 'warning', actions: [] } : null
+}
+
+/** A span as the Merging rows show it: `<1m`, `12m`, or `1h 20m`. */
+function spanOf(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000)
+  return minutes < 1 ? '<1m' : minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}
+
+/** A place in words, such as `2nd`. */
+function ordinal(place: number): string {
+  const teen = place % 100 >= 11 && place % 100 <= 13
+  return `${place}${(teen ? undefined : ['th', 'st', 'nd', 'rd'][place % 10]) ?? 'th'}`
+}
+
+/** How a queued PR's check goes, in words, such as `290/412 tests (18m)`, or `checks running (18m)` without a count.
+ * One without a slot gives its place in line when other checks wait too, such as `waiting for a check slot, 2nd in
+ * line`. A second try, which follows a first that failed, says so. */
+function checkNote(check: QueueCheck, now: number): string {
+  return check.state === 'queued'
+    ? `waiting for a check slot${check.of > 1 ? `, ${ordinal(check.place)} in line` : ''}`
+    : `${check.total ? `${check.done}/${check.total} tests` : 'checks running'}${check.attempt ? ', second try' : ''} (${spanOf(now - check.since * 1000)})`
+}
+
+/**
+ * A queued PR's note: what the queue says it waits on, with its check's progress in place of `checks starting` or
+ * `checks running`, and a batch by its size. The queue's words are up to a minute old, so when no check runs or waits
+ * any more, the note says how the PR's `own` checks ended. A PR that only waits its turn has no note of its own.
+ */
+export function mergeNote(wait: string, check: QueueCheck | undefined, now: number, own: Check[] = []):
+  string | undefined {
+  const note = wait === 'waiting' ? ''
+    : wait.replace(/^batch with ([^:]+):/, (_, others: string) => `batch of ${others.split(',').length + 1}:`)
+  const said = check && typeof check === 'object' ? checkNote(check, now) : ''
+  if (said && /checks (starting|running)$/.test(note)) {
+    return note.replace(/checks (starting|running)$/, said)
+  }
+  const ended = note.startsWith('batch of ') || own.length === 0 ? undefined : checksPassed(own) ? 'checks passed'
+    : own.some(one => ['failed', 'timed-out', 'lost'].includes(one.status)) ? 'checks failed' : undefined
+  if (ended && /checks (starting|running)$/.test(note)) {
+    return note.replace(/checks (starting|running)$/, ended)
+  }
+  // A note that says why the dispatcher holds the check already covers its place in line.
+  return (/check waiting for /.test(note) ? note : [note, said].filter(Boolean).join(' · ')) || undefined
+}
+
+/** How far a queued PR's running check got, by its tests or else its usual time, and whether it's past that time. */
+function progressOf(check: QueueCheck | undefined, now: number): Pick<MergePlace, 'progress' | 'late'> {
+  if (check?.state !== 'running') {
+    return {}
+  }
+  const share = check.total ? (check.done ?? 0) / check.total
+    : check.usual ? (now / 1000 - check.since) / check.usual : undefined
+  return { ...(share === undefined ? {} : { progress: Math.min(1, Math.max(0, share)) }),
+    ...(check.late ? { late: true } : {}) }
+}
+
 /** The merge queue in the board's read, or an empty one when the read holds none the board can use. */
 export function mergeQueueOf(saved: unknown): MergeQueue {
   const parsed = (typeof saved === 'object' && saved !== null ? saved : {}) as Partial<MergeQueue>
   const push = parsed.push
   const branches = parsed.agentBranches
+  const sync = parsed.sync
   return { queue: Array.isArray(parsed.queue) ? parsed.queue : [],
     dropped: Array.isArray(parsed.dropped) ? parsed.dropped : [],
+    sync: typeof sync === 'object' && sync !== null && (sync.state === 'running' || sync.state === 'failed')
+      && typeof sync.text === 'string' ? sync : null,
     ahead: typeof parsed.ahead === 'number' && parsed.ahead > 0 ? parsed.ahead : 0,
     push: typeof push === 'object' && push !== null && typeof push.state === 'string' ? push : null,
     agentBranches: typeof branches === 'object' && branches !== null && typeof branches.pushed === 'number'
@@ -797,9 +931,9 @@ export function githubRows(queue: MergeQueue, backup: BackupState | null, zone: 
     if (branches) {
       const failed = branches.failed ?? []
       const waits = branches.waiting === 0 ? '' : push.state === 'retrying'
-        ? `${branches.waiting} wait for main's push` : `${branches.waiting} wait for the next push`
+        ? `${branches.waiting} waiting for main's push` : `${branches.waiting} waiting for the next push`
       const sent = branches.pushedAt ? `last push ${whenOf(branches.pushedAt, zone)}` : ''
-      const counts = branches.pushed + branches.waiting === 0 ? 'none to push'
+      const counts = branches.pushed + branches.waiting === 0 ? 'nothing to push'
         : [`${branches.pushed} pushed`, waits || sent].filter(Boolean).join(', ')
       const note = failed.length > 0 ? `${counts}; couldn't push ${failed.join(', ')}: ${branches.error || 'git failed'}`
         : counts
@@ -813,7 +947,7 @@ export function githubRows(queue: MergeQueue, backup: BackupState | null, zone: 
   const committed = backup.committedAt ? `last commit ${whenOf(backup.committedAt, zone)}` : 'no commit yet'
   const pushed = backup.remote === null ? 'no backup remote'
     : backup.pushedAt ? `last push ${whenOf(backup.pushedAt, zone)}` : `never pushed to ${backup.remote}`
-  const waits = backup.remote !== null && backup.waiting && !backup.error ? 'a commit waits for the hourly push' : ''
+  const waits = backup.remote !== null && backup.waiting && !backup.error ? 'unpushed commits; agent-desk pushes once an hour' : ''
   const note = [committed, pushed, waits].filter(Boolean).join(', ')
   rows.push(touchpoint('backup', backup.error ? `${note}; ${backup.error}` : note, Boolean(backup.error)))
   return rows

@@ -41,13 +41,13 @@ export async function deleteIssue() {
   const sent = await res?.json().catch(() => ({}))
   if (!res?.ok) {
     ui.deleting = { ...asked, status: 'typing',
-      error: res ? sent?.error ?? `the server refused (${res.status})` : 'the agent-desk server is not answering' }
+      error: res ? sent?.error ?? `the server refused (${res.status})` : 'the agent-desk server isn\'t answering' }
     draw()
     return
   }
   ui.deleting = null
   closeDetail()
-  toast(`Deleted #${asked.number}.`)
+  toast(`Deleted #${asked.number}.`, 'success')
 }
 
 /** The sidebar's Delete Issue button for issue `number`, which opens the confirm dialog. */

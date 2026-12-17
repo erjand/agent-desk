@@ -61,8 +61,10 @@ your account can:
 agent-desk keeps its store, check logs, snapshots, and screenshots in its state folder, `~/.local/state/agent-desk`,
 or `agent-desk` under `XDG_STATE_HOME`. The folder is private to your account: opening the store creates it with mode
 0700 and narrows it to 0700 when group or others can enter it, and `agent-desk doctor` warns when they can. Other
-accounts on the machine can't read what agents and comments wrote there. `~/.config/agent-desk/projects`, which names
-each project and its checkout, keeps the umask's mode.
+accounts on the machine can't read what agents and comments wrote there. The backup repository, which holds every
+project's issues, reviews, and comments, is private to your account too: the first backup creates it with mode 0700, and
+`agent-desk doctor` warns when group or others can enter it. `~/.config/agent-desk/projects`, which names each project
+and its checkout, keeps the umask's mode.
 
 Keep secrets out of the repository and out of `env` in `.agent-desk.json`, which the dispatcher passes to
 each run.

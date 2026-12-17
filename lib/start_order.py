@@ -1,7 +1,7 @@
 """Sorts a project's start order into its default: the issues that can start now, then the ones that wait.
 
-lib/store.py's `Store.sort_order` calls `sorted_order` with the store's items, and `agent-desk queue order --sort` runs
-it. The order has two tiers, one after the other:
+lib/store_order.py's `Store.sort_order` calls `sorted_order` with the store's items, and `agent-desk queue order --sort`
+runs it. The order has two tiers, one after the other:
 
 1. Startable: an issue with no blocker still open and, for each of its serial groups, no other issue in progress
    holding the group and no issue earlier in this tier in the same group. These sort by number.

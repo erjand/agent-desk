@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_work_scripts import REPO, Desk, git  # noqa: E402
+from test_work_scripts import Desk, fail_store_read, git  # noqa: E402
 
 SESSION = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 
@@ -111,6 +111,19 @@ class RefusedStartTest(StartCase):
         self.assertNotIn(f"agent/issue-{number}", self.branches())
         self.assertEqual(self.notes(number), [])
 
+    def test_the_checkout_and_the_setup_see_the_projects_env(self):
+        # A post-checkout hook runs inside `git worktree add`, as Git LFS's smudge filter does.
+        seen = f'echo "$MARK $GIT_LFS_SKIP_SMUDGE" >>"{self.root}/seen"'
+        hook = self.main / ".git" / "hooks" / "post-checkout"
+        hook.write_text(f"#!/bin/bash\n{seen}\n")
+        hook.chmod(0o755)
+        self.configure(env={"MARK": "~/marked", "GIT_LFS_SKIP_SMUDGE": "1", "1BAD": "x"},
+                       worktree={"setup": seen})
+        number = self.issue(status="queued")
+        done = self.start(number)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.root / "seen").read_text(), f"{self.home}/marked 1\n" * 2)
+
     def test_a_failed_setup_gives_the_claim_back_and_leaves_no_worktree(self):
         self.configure(worktree={"setup": "exit 1"})
         number = self.issue(status="queued")
@@ -138,6 +151,16 @@ class RefusedStartTest(StartCase):
         self.assertEqual(done.returncode, 1)
         self.assertEqual(self.item(number)["status"], "in-progress")
         self.assertFalse(self.worktree(f"issue-{number}").exists())
+
+    def test_a_failed_setup_keeps_the_issue_in_progress_when_its_reviews_cannot_be_read(self):
+        self.configure(worktree={"setup": "exit 1"})
+        number = self.issue(status="queued")
+        fail_store_read(self.root / "fakes", "review list")
+        done = self.start(number)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(f"couldn't read the reviews of agent/issue-{number}, so #{number} stays in progress",
+                      done.stderr)
+        self.assertEqual(self.item(number)["status"], "in-progress")
 
 
 if __name__ == "__main__":

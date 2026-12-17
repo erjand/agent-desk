@@ -2,15 +2,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { Actions, barHeight, boxOf, CommentForm, logLines, onDetailScroll, preview, RunLog, sendOf, showTabTop, shownReview,
+import { Actions, barHeight, boxOf, CommentForm, onDetailScroll, preview, RunLog, sendOf, showTabTop, shownReview,
   StatusNote, tabsOf, titleTarget } from './app-detail.js'
 import { BodyEdit, canSave, commentEdit, commentEditable, commentField, EditButton, EditedMark, editing,
   editingLabels, editKey, LabelsButton, LabelsEdit, MarkdownBox, toggleLabels, writeLabels } from './app-edit.js'
-import { Icon, Label, LabelPicker, STATE_LABELS } from './app-parts.js'
+import { Confirming, Icon, Label, LabelPicker, STATE_LABELS } from './app-parts.js'
 import { askDelete, cancelDelete, confirmsDelete, DeleteButton, DeleteDialog, DeleteForm, deleteIssue }
   from './app-delete.js'
 import { ReviewButton } from './app-review.js'
+import { CHECK_LOG_LINES, CheckLog, Checks, followsChecks, tailOf } from './app-checks.js'
 import { ui } from './app-state.js'
+import { clockOf } from './app-usage.js'
 
 type Box = { top: number; bottom?: number }
 
@@ -151,9 +153,24 @@ test('an issue\'s preview reads again once its card\'s labels change, as after M
     assert.equal(reads, 2)
     assert.deepEqual(preview('issue', 'game', 70, '')?.data.labels, [])
     assert.equal(reads, 2)
+    // Designed moves the card before its command ends, so that read can still show needs-design. The store's next event
+    // reads the issue again.
+    labels = ['needs-design']
+    preview('issue', 'game', 70, 'open')
+    await settle()
+    preview('issue', 'game', 70, 'open')
+    await settle()
+    assert.equal(reads, 3)
+    labels = []
+    ui.storeEvent = 41
+    preview('issue', 'game', 70, 'open')
+    await settle()
+    assert.equal(reads, 4)
+    assert.deepEqual(preview('issue', 'game', 70, 'open')?.data.labels, [])
   } finally {
     globalThis.fetch = real
     Object.assign(globalThis, { DOMParser: parser })
+    ui.storeEvent = 0
   }
 })
 
@@ -241,8 +258,8 @@ test('each comment box says what its Send to Agent sends, and a closed issue\'s 
   assert.deepEqual(formOf({ kind: 'issue', issue: { state: 'open', idea: false } }), {
     foot: `${sends}, and asks for a run of this issue.`, buttons: ['Send to Agent', 'Comment'] })
   assert.deepEqual(formOf({ kind: 'issue', issue: { state: 'open', idea: true } }), {
-    foot: 'Markdown works here. Send to Agent adds @agent to the comment and asks the agent to discuss this idea; it '
-      + 'changes no code.',
+    foot: 'Markdown works here. Send to Agent adds @agent to the comment and asks the agent to discuss this idea. The '
+      + 'agent doesn\'t change any code.',
     buttons: ['Send to Agent', 'Comment'] })
   assert.deepEqual(formOf({ kind: 'issue', issue: { state: 'completed', idea: false } }),
     { foot: 'Markdown works here.', buttons: ['Comment'] })
@@ -336,14 +353,24 @@ test('a failing card\'s note shows as what went wrong, and its wait on its own l
   assert.equal(wait.class, 'status-line status-wait muted')
   assert.equal(wait.icon, 'waiting muted')
   assert.equal(wait.text, 'Waiting on you for 16m')
-  const at = new Date(since).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
-  assert.equal(wait.title, `In Needs You since ${at}`)
+  const at = new Date(since)
+  assert.equal(wait.title, `In Needs You since ${at.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${
+    clockOf(at)}`)
   assert.deepEqual(rest, [])
 })
 
+test('the wait\'s tooltip names when the card reached Needs You on the 24-hour clock', () => {
+  const since = new Date(2025, 11, 9, 20, 47)
+  const [wait] = statusLines({ stage: 'needs', since: since.toISOString() })
+  const day = since.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  assert.equal(wait.title, `In Needs You since ${day}, 20:47`)
+  const morning = new Date(2025, 11, 9, 8, 5)
+  assert.equal(statusLines({ stage: 'needs', since: morning.toISOString() })[0].title, `In Needs You since ${day}, 08:05`)
+})
+
 test('a note that names no failure stays muted with no icon, and a card outside Needs You shows no wait', () => {
-  assert.deepEqual(statusLines({ stage: 'queued', note: 'waits for Start', since: new Date().toISOString() }),
-    [{ class: 'status-line muted', title: undefined, icon: undefined, text: 'waits for Start' }])
+  assert.deepEqual(statusLines({ stage: 'queued', note: 'waiting for you to press Start', since: new Date().toISOString() }),
+    [{ class: 'status-line muted', title: undefined, icon: undefined, text: 'waiting for you to press Start' }])
   const [note, wait] = statusLines({ stage: 'needs', state: 'review', note: 'left the merge queue: conflicts',
     since: new Date(Date.now() - 3 * 3_600_000).toISOString() })
   assert.equal(note.class, 'status-line muted')
@@ -372,6 +399,8 @@ test('an issue with a review shows Issue and Review tabs, an issue alone no Revi
   const related = { subs: [{ state: 'open' }, { state: 'completed' }], blockedBy: [{ state: 'open' }], blocking: [] }
   assert.deepEqual(ids(tabsOf({ issue: 12, issueData, related })), [['issue', 3], ['deps', 2], ['log', undefined]])
   assert.equal(tabsOf({}).length, 0)
+  // A working chore's page has no issue or review, and shows its run's Agent Log alone.
+  assert.deepEqual(ids(tabsOf({ choreRun: 5 })), [['log', undefined]])
 })
 
 test('the Issue tab\'s box posts to the issue, and the Review tab\'s to a review that can still change', () => {
@@ -551,30 +580,129 @@ test('an edited comment says edited after its time, with the edit\'s time on hov
   assert.match(String(mark.props.title), /^Edited .*2026/)
 })
 
-test('the agent log draws each leading time in its own span and copies as the joined lines', () => {
-  type Part = string | { type: string; props: { class: string; children: string } }
-  const lines = ['15:11:10 Read web/app.js', 'continued output', '15:11:12 Waiting until 15:12:00 for checks']
-  const parts = logLines(lines) as Part[]
-  const shown = parts.map(part => (typeof part === 'string' ? part : `[${part.props.class}:${part.props.children}]`))
-  assert.deepEqual(shown, ['[log-time:15:11:10]', ' Read web/app.js', '\n', 'continued output', '\n',
-    '[log-time:15:11:12]', ' Waiting until 15:12:00 for checks'])
-  const copied = parts.map(part => (typeof part === 'string' ? part : part.props.children)).join('')
-  assert.equal(copied, lines.join('\n'))
-  assert.deepEqual(logLines(['15:11 short stamp', '15:11:10x no space']),
-    ['15:11 short stamp', '\n', '15:11:10x no space'])
+test('an edited comment\'s hover names the edit\'s date and its time on the 24-hour clock', () => {
+  for (const [hour, clock] of [[20, '20:47'], [8, '08:05']] as const) {
+    const at = new Date(2026, 10, 14, hour, hour === 20 ? 47 : 5)
+    const [mark] = find(EditedMark({ at: at.toISOString() }) as Tree, one => one.props.class === 'muted edited-mark')
+    assert.equal(mark.props.title, `Edited ${at.toLocaleDateString([], { dateStyle: 'medium' })}, ${clock}`)
+  }
 })
 
-test('the agent log draws each beat line muted, its time too, and copies it as the line', () => {
-  type Part = string | { type: string; props: { class: string; children: Part | Part[] } }
-  const lines = ['15:00:00 → Bash: just test', '15:05:00 Still in Bash for 5 min: just test', '15:06:00 done']
-  const parts = logLines(lines, [1]) as Part[]
-  const shown = (part: Part): string => typeof part === 'string' ? part
-    : `[${part.props.class}:${[part.props.children].flat().map(shown).join('')}]`
-  assert.deepEqual(parts.map(shown), ['[log-time:15:00:00]', ' → Bash: just test', '\n',
-    '[log-beat:[log-time:15:05:00] Still in Bash for 5 min: just test]', '\n', '[log-time:15:06:00]', ' done'])
-  const copied = (part: Part): string => typeof part === 'string' ? part
-    : [part.props.children].flat().map(copied).join('')
-  assert.equal(parts.map(copied).join(''), lines.join('\n'))
+test('each check\'s log opens under its row, a row folds and opens its log, and a folded one stays folded', () => {
+  const unit = { name: 'unit', state: 'in_progress', url: '/api/check-log?desk=game&check=4' }
+  const lint = { name: 'lint', state: 'failure', url: '/api/check-log?desk=game&check=5' }
+  const merge = { name: 'merge', state: 'queued' }
+  const pr = { checks: [unit, lint, merge] }
+  const real = globalThis.fetch
+  globalThis.fetch = (async () => ({ ok: false })) as unknown as typeof fetch
+  const drawn = () => Checks({ pr }) as Tree
+  const rows = () => find(drawn(), one => one.type === 'button')
+  const carets = () => find(drawn(), one => one.props.class === 'caret').map(one => text(one.props.children as Tree))
+  const logs = () => find(drawn(), one => one.type === CheckLog).map(one => (one.props.check as { name: string }).name)
+  try {
+    ui.checkClosed.clear()
+    // Every log shows at first. A queued check has no log yet, so its row is no button and has no caret.
+    assert.deepEqual(rows().map(one => one.props['aria-expanded']), ['true', 'true'])
+    assert.deepEqual(carets(), ['▾', '▾', ''])
+    assert.deepEqual(logs(), ['unit', 'lint'])
+    assert.equal(followsChecks(pr), true)
+    // Each log sits right under its own row.
+    const box = drawn() as Element
+    const order = [box.props.children].flat(2).map(one => (one && typeof one === 'object'
+      ? (one as Element).type === CheckLog ? 'log' : 'row' : null)).filter(Boolean)
+    assert.deepEqual(order, ['row', 'log', 'row', 'log', 'row'])
+    ;(rows()[0].props.onClick as () => void)()
+    assert.deepEqual(logs(), ['lint'])
+    assert.deepEqual(carets(), ['▸', '▾', ''])
+    assert.equal(rows()[0].props['aria-expanded'], 'false')
+    // Only an open log of a check that still runs keeps the tab reading.
+    assert.equal(followsChecks(pr), false)
+    // A reread brings new check objects with the same URLs, and the folded log stays folded.
+    const reread = { checks: pr.checks.map(check => ({ ...check })) }
+    assert.deepEqual(find(Checks({ pr: reread }) as Tree, one => one.type === CheckLog)
+      .map(one => (one.props.check as { name: string }).name), ['lint'])
+    assert.equal(followsChecks(reread), false)
+    ;(rows()[0].props.onClick as () => void)()
+    assert.deepEqual(logs(), ['unit', 'lint'])
+    assert.equal(ui.checkStick.get(unit.url), true)
+    assert.equal(followsChecks(pr), true)
+  } finally {
+    globalThis.fetch = real
+    ui.checkClosed.clear()
+    ui.checkStick.clear()
+    ui.checkLogs.clear()
+  }
+})
+
+test('two attempts of a check each get a row with its number, and fold apart', () => {
+  const first = { name: 'test', state: 'failure', url: '/api/check-log?desk=game&check=6', attempt: 1 }
+  const second = { name: 'test', state: 'timed_out', url: '/api/check-log?desk=game&check=7', attempt: 2 }
+  const real = globalThis.fetch
+  globalThis.fetch = (async () => ({ ok: false })) as unknown as typeof fetch
+  const drawn = () => Checks({ pr: { checks: [first, second] } }) as Tree
+  const rows = () => find(drawn(), one => one.type === 'button')
+  try {
+    ui.checkClosed.clear()
+    assert.match(text(rows()[0]), /test\s*attempt 1\s*failure/)
+    assert.match(text(rows()[1]), /test\s*attempt 2\s*timed out/)
+    ;(rows()[1].props.onClick as () => void)()
+    assert.deepEqual(find(drawn(), one => one.type === CheckLog).map(one => one.props.check), [first])
+  } finally {
+    globalThis.fetch = real
+    ui.checkClosed.clear()
+    ui.checkLogs.clear()
+  }
+})
+
+test('an open check log shows its last lines with a Live badge while it runs, and reads once more when it ends',
+  async () => {
+    const url = '/api/check-log?desk=game&check=9'
+    const real = globalThis.fetch
+    let reads = 0
+    const log = Array.from({ length: CHECK_LOG_LINES + 25 }, (_, at) => `line ${at + 1}`).join('\n') + '\n'
+    globalThis.fetch = (async (asked: string) => {
+      assert.equal(asked, url)
+      reads += 1
+      return { ok: true, text: async () => log }
+    }) as unknown as typeof fetch
+    const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+    const drawn = (state: string) => CheckLog({ check: { name: 'unit', state, url } }) as Tree
+    try {
+      ui.checkLogs.delete(url)
+      assert.match(text(drawn('in_progress')), /Reading the check's log/)
+      await settle()
+      const running = drawn('in_progress')
+      assert.equal(reads, 1)
+      assert.equal(find(running, one => one.props.class === 'live').length, 1)
+      const [raw] = find(running, one => one.type === 'a')
+      assert.deepEqual([raw.props.href, raw.props.target, text(raw.props.children as Tree)], [url, '_blank', 'Open Raw'])
+      const [pre] = find(running, one => one.type === 'pre')
+      assert.equal(pre.props['data-url'], url)
+      const shown = text(pre.props.children as Tree).split('\n')
+      assert.deepEqual(shown.slice(0, 2), ['25 earlier lines left out. Open Raw shows the whole log.', 'line 26'])
+      assert.equal(shown.length, CHECK_LOG_LINES + 1)
+      assert.equal(shown.at(-1), `line ${CHECK_LOG_LINES + 25}`)
+      // Within LOG_MS of its last read the log waits; once the check ends it reads the last lines, then waits.
+      drawn('in_progress')
+      assert.equal(reads, 1)
+      const ended = drawn('success')
+      await settle()
+      assert.equal(reads, 2)
+      assert.equal(find(ended, one => one.props.class === 'live').length, 0)
+      drawn('success')
+      await settle()
+      assert.equal(reads, 2)
+    } finally {
+      globalThis.fetch = real
+      ui.checkLogs.delete(url)
+    }
+  })
+
+test('a check log\'s tail keeps its last lines and counts the ones before them', () => {
+  assert.deepEqual(tailOf(''), { lines: [], cut: 0 })
+  assert.deepEqual(tailOf('one\ntwo\n'), { lines: ['one', 'two'], cut: 0 })
+  const long = Array.from({ length: CHECK_LOG_LINES + 1 }, (_, at) => String(at)).join('\n')
+  assert.deepEqual(tailOf(long), { lines: long.split('\n').slice(1), cut: 1 })
 })
 
 test('Delete Issue confirms only on the issue\'s number with its #, as the dialog asks', () => {
@@ -691,6 +819,38 @@ test('the Labels section\'s Edit opens a picker of the project\'s labels with th
   }
 })
 
+test('on an issue in Needs Design the picker shows needs-design pressed, says what pressing it does, and takes it off',
+  async () => {
+  const real = globalThis.fetch
+  const posts: unknown[] = []
+  globalThis.fetch = (async (_url: string, init: { body: string }) => {
+    posts.push(JSON.parse(init.body))
+    return new Response(JSON.stringify({ labels: ['bug'] }), { status: 200 })
+  }) as typeof fetch
+  ui.server = { desks: [{ id: 'game', title: 'Game', labels: { bug: 'd73a4a', 'on-hold': 'ededed' } }] }
+  const shown: unknown[] = []
+  const reload = (change: (data: { labels: unknown[] }) => unknown) => shown.push(change({ labels: [] }))
+  const presses = (names: string[]) => find(LabelPicker((LabelsEdit({ desk: 'game', number: 12, picked: names,
+    reload }) as Element).props) as Tree, one => one.props.class === 'label-pick')
+  try {
+    toggleLabels('game', 12)
+    const [bug, design, ...others] = presses(['bug', 'needs-design'])
+    assert.equal(others.length, 0, 'no other state label shows')
+    assert.equal(bug.props.title, undefined)
+    assert.equal(design.props['aria-pressed'], 'true')
+    assert.equal(design.props.title, 'Takes needs-design off, as Designed does')
+    ;(design.props.onClick as () => void)()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.deepEqual(posts, [{ desk: 'game', number: 12, removeLabels: ['needs-design'] }])
+    assert.deepEqual(shown, [{ labels: [{ name: 'bug', color: 'd73a4a' }] }])
+    assert.equal(presses(['bug']).length, 1, 'the picker never offers to put it back')
+  } finally {
+    globalThis.fetch = real
+    ui.edits.delete(editKey('game', 12, 'labels'))
+    ui.server = null
+  }
+})
+
 test('pressing a label in the picker posts it to /api/edit and shows the stored labels; a refusal shows its reason',
   async () => {
   const real = globalThis.fetch
@@ -755,8 +915,8 @@ test('a run\'s log sentence keeps a space on each side of its command, and a car
   assert.equal(RunLog({ card: { run: 3 }, issue: 7 }), null)
 })
 
-test('Start, Unpick, Designed, Move to Backlog, Cancel Run, and Resume ask to confirm: the first press and Cancel '
-  + 'post nothing, and Confirm posts the action', async () => {
+test('Start, Unpick, Designed, Move to Backlog, Cancel Run, and Resume ask to confirm in a popover under the pressed '
+  + 'button: the first press, Cancel, and a second press post nothing, and Confirm posts the action', async () => {
   const real = globalThis.fetch
   const sent: unknown[] = []
   globalThis.fetch = (async (path: string, init: { body: string }) => {
@@ -777,6 +937,12 @@ test('Start, Unpick, Designed, Move to Backlog, Cancel Run, and Resume ask to co
       pressed(card, label)
       assert.deepEqual(ui.confirming, { id: 'game:41', action })
       assert.deepEqual(buttons(card).map(one => text(one).trim()), [`Confirm ${label}`, 'Cancel'])
+      const [waiting] = find(Actions({ card }) as Tree, one => one.type === Confirming)
+      const held = waiting.props.button as Element
+      assert.equal(text(held).trim(), label, 'the pressed button keeps its place and label')
+      ;(held.props.onClick as () => void)()
+      assert.equal(ui.confirming, null, 'pressing it again cancels')
+      pressed(card, label)
       pressed(card, 'Cancel')
       assert.equal(ui.confirming, null)
       pressed(card, label)

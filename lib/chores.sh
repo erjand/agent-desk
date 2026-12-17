@@ -13,32 +13,35 @@
 # does, and the store's runs table records when each chore last started and how its run ended.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 chores_main() {
     mode=${1:-status}
     source "$(dirname "$0")/common.sh"
     cd "$main"
 
-    # Each chore and the days between its runs, from the config's chores.every, with "paused" after one the timer skips.
+    # Each chore with the days between its runs from the config's chores.every, as the table shows them and in whole
+    # seconds for the arithmetic, with "paused" after one the timer skips.
     mapfile -t chores < <(desk_config --chores)
-    # At most one chore starts in this many hours, so the chores spread out instead of falling due together: about the
-    # shortest interval in hours divided by the number of chores.
-    gap_hours=$(desk_config chores.gapHours 18)
-    # A chore that files issues, such as audit or security-audit, waits while this many of them are open, and any
+    # At most one chore starts in chores.gapHours, 18 by default, so the chores spread out instead of falling due
+    # together: about the shortest interval in hours divided by the number of chores. Read in whole seconds.
+    gap=$(desk_config --scaled chores.gapHours 3600 18)
+    # A chore that files issues, such as audit or audit-security, waits while this many of them are open, and any
     # other chore waits while its last PR is open, so chores never get ahead of the user's reviews.
     max_audit_issues=$(desk_config chores.maxAuditIssues 5)
     # A chore starts only while the machine has this much memory available, so it never pushes the user's work or the
-    # agents toward earlyoom. The default is a share of the machine's memory, 12 GB of 64.
-    min_free_gb=$(desk_config chores.minFreeGB "$(python3 -B "$desk_lib/memory.py" default minFreeGB)")
+    # agents toward earlyoom. The default is a share of the machine's memory, 12 GB of 64. Read in KB, as /proc/meminfo
+    # gives it.
+    min_free_gb=$(python3 -B "$desk_lib/memory.py" default minFreeGB)
+    min_free_kb=$(desk_config --scaled chores.minFreeGB 1048576 "$min_free_gb")
     ((${#chores[@]})) || { echo "No chores in $main/.agent-desk.json."; exit 0; }
 
     # Why the machine can't spare the memory for a chore now, or nothing.
     memory_short() {
         local available
-        available=$(awk '$1 == "MemAvailable:" { print int($2 / 1048576) }' /proc/meminfo)
-        ((available >= min_free_gb)) \
-            || echo "only $available GB of memory is free, under the $min_free_gb GB a chore needs"
+        available=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)
+        ((available >= min_free_kb)) || awk -v available="$available" -v needed="$min_free_kb" 'BEGIN {
+            printf "only %d GB of memory is free, under the %g GB a chore needs\n", available / 1048576,
+                needed / 1048576
+        }'
     }
 
     # What holds a chore back while the user catches up on its output, or nothing.
@@ -70,8 +73,7 @@ chores_main() {
     }
 
     now=$(date +%s)
-    # No chore starts within gap_hours of the last one to start.
-    gap=$((gap_hours * 3600))
+    # No chore starts within gap seconds of the last one to start.
     latest=$(cut -f2 <<<"$runs" | sort -n | tail -n 1)
     next_start=$now
     [[ -n $latest ]] && next_start=$((latest + gap))
@@ -82,14 +84,14 @@ chores_main() {
     order=0
     for entry in "${chores[@]}"; do
         order=$((order + 1))
-        read -r skill days state <<<"$entry"
+        read -r skill _ every state <<<"$entry"
         read -r at status <<<"$(last_run "$skill")"
         due=$now
         under_way[$skill]=
         if [[ -z ${at:-} ]]; then
             last_shown[$skill]=never
         else
-            due=$((at + days * 86400))
+            due=$((at + every))
             case $status in
                 requested) last_shown[$skill]="queued for $(((now - at) / 60)) min" under_way[$skill]=1 ;;
                 running) last_shown[$skill]="running for $(((now - at) / 60)) min" under_way[$skill]=1 ;;
@@ -105,7 +107,7 @@ chores_main() {
         fi
     done
 
-    # Chores take turns in the order they fall due, then in the order listed, each at least gap_hours after the one
+    # Chores take turns in the order they fall due, then by name, each at least gap seconds after the one
     # before, so the first in line is the one a tick starts.
     declare -A start_at
     slot=$next_start
@@ -137,7 +139,7 @@ chores_main() {
         {
             printf '%-*s %-6s %-28s %s\n' "$width" Chore Every "Last run" Next
             for entry in "${chores[@]}"; do
-                read -r skill days state <<<"$entry"
+                read -r skill days _ state <<<"$entry"
                 if [[ $state == paused ]]; then
                     next=paused
                 elif [[ -n ${waits[$skill]} ]]; then

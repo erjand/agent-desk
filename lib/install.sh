@@ -11,8 +11,6 @@
 # checkout, and when the dispatcher that starts every run isn't running.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 install_main() {
     lib=$(cd "$(dirname "$0")" && pwd)
     root=$(dirname "$lib")
@@ -76,7 +74,7 @@ JSON
     echo "Registered $repo in the local store."
     python3 -B "$lib/desk_path.py" "$root"
     if ! systemctl --user is-active --quiet agent-desk-dispatch.service 2>/dev/null; then
-        echo "The dispatcher isn't running, and it starts every agent, chore, and fix run. Turn it on with" \
+        echo "The dispatcher isn't running, and it starts agent, chore, and fix runs. Turn it on with" \
             "agent-desk dispatch install." >&2
     fi
 }

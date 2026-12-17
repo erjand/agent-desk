@@ -11,9 +11,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hold  # noqa: E402
+import run_units  # noqa: E402
 import store  # noqa: E402
+from busy_case import hold_write_lock  # noqa: E402
 
 # The store read the tests stand in for, which one test runs against a store of its own.
 WAITING = hold.waiting_requests
@@ -27,6 +30,7 @@ class HoldCase(unittest.TestCase):
         state = Path(self.folder.name)
         self.patches = [mock.patch.object(hold, "STATE", state), mock.patch.object(hold, "HOLD", state / "hold.json"),
                         mock.patch.object(hold, "LOCK", state / "hold.lock"),
+                        mock.patch.object(hold, "STORE", state / "desk.sqlite"),
                         mock.patch.object(hold, "waiting_requests", return_value=[])]
         for patch in self.patches:
             patch.start()
@@ -44,13 +48,13 @@ class HoldTest(HoldCase):
         before = hold.status()
         for choice, expected in (("codex", {"org/game": "codex", "org/site": "codex"}), ("default", {})):
             with mock.patch.object(hold, "save", wraps=hold.save) as save:
-                hold.set_issue_runner("org/game", choice, "org/site")
+                hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/game", choice, "org/site")
                 save.assert_called_once()
             self.assertEqual(hold.status(), {**before, "issueRunners": {**before["issueRunners"], **expected}})
 
     def test_issue_runner_choices_survive_mode_changes_and_reset_one_project(self):
-        hold.set_issue_runner("org/game", "codex")
-        hold.set_issue_runner("org/site", "claude")
+        hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/game", "codex")
+        hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/site", "claude")
         hold.set_state("held")
         hold.resume()
         saved = hold.status()
@@ -58,13 +62,41 @@ class HoldTest(HoldCase):
         self.assertEqual(hold.issue_runner_override(saved, "org/site"), "claude")
         self.assertIsNone(hold.issue_runner_override(saved, "org/other"))
 
-        hold.set_issue_runner("org/game", "default")
+        hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/game", "default")
         self.assertEqual(hold.status()["issueRunners"], {"org/site": "claude"})
         with self.assertRaises(ValueError):
-            hold.set_issue_runner("org/site", "other")
+            hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/site", "other")
         self.assertEqual(hold.issue_runner_override(hold.status(), "org/site"), "claude")
-        hold.set_issue_runner("org/site", "default")
+        hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/site", "default")
         self.assertNotIn("issueRunners", hold.status())
+
+    def test_model_overrides_save_beside_the_runners_and_outlast_a_lost_state(self):
+        hold.set_override("issueRunners", hold.ISSUE_RUNNERS, "org/game", "codex")
+        with mock.patch.object(hold, "save", wraps=hold.save) as save:
+            hold.set_override("issueModels", hold.ISSUE_MODELS, "org/game", "sonnet", "org/site")
+            save.assert_called_once()
+        saved = hold.status()
+        self.assertEqual(saved["issueModels"], {"org/game": "sonnet", "org/site": "sonnet"})
+        self.assertEqual(saved["issueRunners"], {"org/game": "codex"}, "a model override leaves the runner alone")
+        with self.assertRaises(ValueError):
+            hold.set_override("issueModels", hold.ISSUE_MODELS, "org/game", "gpt-5")
+        hold.save({**saved, "state": "lost"})
+        self.assertEqual(hold.override_of(hold.status(), "issueModels", hold.ISSUE_MODELS, "org/game"), "sonnet")
+        hold.save({"state": "running", "issueModels": {"org/game": "claude-opus-5-5", "org/site": "haiku"}})
+        self.assertIsNone(hold.override_of(hold.status(), "issueModels", hold.ISSUE_MODELS, "org/game"),
+                          "only the four aliases count")
+        self.assertIsNone(hold.override_of(hold.status(), "issueModels", hold.ISSUE_MODELS, "org/other"))
+
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(hold.main(["hold.py", "issue-model", "org/game", "fable", "org/other"]), 0)
+            self.assertEqual(hold.main(["hold.py", "issue-model", "org/game"]), 0)
+            self.assertEqual(hold.main(["hold.py", "issue-model", "org/site", "default"]), 0)
+            self.assertEqual(hold.main(["hold.py", "issue-model", "org/site"]), 0)
+            self.assertEqual(hold.main(["hold.py", "issue-model", "org/game", "codex"]), 2)
+        self.assertEqual(out.getvalue(), "fable\n\n")
+        self.assertEqual(hold.status()["issueModels"], {"org/game": "fable", "org/other": "fable"})
+        self.assertEqual(hold.PROJECT_FIELDS["issueModels"], "its Claude model override")
 
     def test_the_runs_working_are_the_dispatchers_running_units(self):
         path = Path(self.folder.name) / "desk.sqlite"
@@ -82,9 +114,22 @@ class HoldTest(HoldCase):
         hold.set_state("held", now="t1")
         data = hold.status()
         self.assertEqual((data["state"], data["since"], data["before"]), ("held", "t1", "manual"))
-        hold.resume()
+        self.assertTrue(hold.resume())
         data = hold.status()
         self.assertEqual((data["state"], data.get("before")), ("manual", None))
+
+    def test_resume_outside_hold_leaves_the_state_as_it_was_and_exits_1(self):
+        for state, repo in (("manual", None), ("running", None), ("manual", "org/game")):
+            with self.subTest(state=state, held=repo):
+                hold.set_state(state)
+                if repo:
+                    hold.set_state("held", repo=repo)
+                hold.update(lambda data: data.update(picked=["org/game#12"], picked_runs=[6]))
+                saved = hold.HOLD.read_bytes()
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(hold.main(["hold.py", "resume"]), 1)
+                self.assertIn("isn't on Hold", err.getvalue())
+                self.assertEqual(hold.HOLD.read_bytes(), saved)
 
     def test_auto_clears_the_state(self):
         hold.set_state("held", now="t1")
@@ -204,6 +249,79 @@ REQUESTS = [{"id": 5, "project": "org/game", "kind": "agent", "target": "12"},
             {"id": 6, "project": "org/game", "kind": "agent", "target": "12"},
             {"id": 8, "project": "org/game", "kind": "fix", "target": "30"},
             {"id": 9, "project": "org/town", "kind": "agent", "target": "7"}]
+
+
+class StartOrderTest(HoldCase):
+    """Start moves the issue it picks ahead of the queued and waiting issues nobody picked."""
+
+    def setUp(self):
+        super().setUp()
+        self.desk = store.Store(hold.STORE)
+        self.addCleanup(self.desk.close)
+        for title in ("One", "Two", "Three", "Four", "Five"):
+            self.desk.create("org/game", "issue", title, labels=["agent-ready"])
+        self.desk.create("org/town", "issue", "Elsewhere", labels=["agent-ready"])
+        with redirect_stdout(io.StringIO()):
+            hold.set_state("manual")
+
+    def start(self, issue, repo="org/game"):
+        self.assertEqual(hold.main(["hold.py", "start", str(issue), repo]), 0)
+
+    def order(self, repo="org/game"):
+        return [one["number"] for one in self.desk.order(repo)]
+
+    def test_start_moves_the_issue_behind_the_picked_ones_and_ahead_of_the_rest(self):
+        self.start(4)
+        self.assertEqual(self.order(), [4, 1, 2, 3, 5])
+        self.start(5)
+        self.assertEqual(self.order(), [4, 5, 1, 2, 3])
+        self.assertEqual(hold.status()["picked"], ["org/game#4", "org/game#5"])
+
+    def test_start_leaves_an_issue_with_only_picked_issues_ahead_where_it_is(self):
+        self.start(1)
+        self.start(2)
+        self.assertEqual(self.order(), [1, 2, 3, 4, 5])
+
+    def test_start_moves_an_issue_ahead_of_the_first_unpicked_one_and_behind_a_pick_already_behind_it(self):
+        self.start(3)
+        self.desk.move("org/game", 3, "bottom")
+        self.start(4)
+        self.assertEqual(self.order(), [4, 1, 2, 5, 3])
+
+    def test_start_moves_only_its_own_project_s_order(self):
+        self.start(1, "org/town")
+        self.start(5)
+        self.assertEqual((self.order(), self.order("org/town")), ([5, 1, 2, 3, 4], [1]))
+
+    def test_start_picks_an_issue_outside_the_order_and_moves_nothing(self):
+        self.desk.set_state("org/game", 2, "in-progress")
+        self.start(2)
+        self.assertEqual(self.order(), [1, 3, 4, 5])
+        self.assertEqual(hold.status()["picked"], ["org/game#2"])
+
+    def test_start_moves_the_issue_once_a_busy_store_releases_its_write_lock(self):
+        waits = hold_write_lock(self, self.desk, release_after=2)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.start(4)
+        self.assertEqual((waits, err.getvalue()), ([1, 2], ""))
+        self.assertEqual(self.order(), [4, 1, 2, 3, 5])
+
+    def test_start_on_a_store_that_stays_busy_picks_the_issue_and_says_in_one_line_why_it_did_not_move(self):
+        waits = hold_write_lock(self, self.desk)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.start(4)
+        self.assertEqual(waits, [1, 2, 4])
+        self.assertEqual(err.getvalue(),
+                         "agent-desk: Could not move org/game#4 up the start order: database is locked\n")
+        self.assertEqual((self.order(), hold.status()["picked"]), ([1, 2, 3, 4, 5], ["org/game#4"]))
+
+    def test_start_still_says_nothing_when_another_store_error_stops_the_move(self):
+        err = io.StringIO()
+        with mock.patch.object(store.Store, "move", side_effect=store.StoreError("gone")), redirect_stderr(err):
+            self.start(4)
+        self.assertEqual((self.order(), err.getvalue()), ([1, 2, 3, 4, 5], ""))
 
 
 class PicksTest(HoldCase):
@@ -371,7 +489,7 @@ class SlotsTest(HoldCase):
         self.slots("org/town", "benchmark=0")
         code, out = self.slots()
         self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines()[0::7], ["org/game", "org/town"])
+        self.assertEqual(out.splitlines()[0::8], ["org/game", "org/town"])
         self.assertIn("  benchmark   0   config  2   override", out)
         code, out = self.slots("org/game")
         self.assertEqual(out.splitlines()[:2], ["org/game", "  agent       3   config  3"])
@@ -392,6 +510,31 @@ class SlotsTest(HoldCase):
             self.assertEqual(self.slots("org/game", *args)[0], 2, args)
         self.assertEqual(self.slots("org/elsewhere", "agent=1")[0], 1)
         self.assertIsNone(self.overrides())
+
+    def test_worktree_sets_the_branch_mode_over_the_config_and_the_pool_shrinks_to_one(self):
+        folder = Path(self.folder.name)
+        self.assertEqual(hold.pool_size("org/game", folder / "game"), 5)
+        code, out = self.slots("org/game")
+        self.assertIn("  worktree  worktrees   config worktrees\n", out)
+        code, out = self.slots("org/game", "worktree=branch")
+        self.assertEqual(code, 0, out)
+        self.assertIn("  worktree  branch   config worktrees   override\n", out)
+        self.assertEqual(self.overrides(), {"org/game": {"worktree": "branch"}})
+        self.assertEqual(hold.pool_size("org/game", folder / "game"), 1)
+        self.assertEqual(hold.worktree_mode("org/game", folder / "game"), "branch")
+        # The override doesn't count as a slot, and a mode equal to the config's drops it.
+        self.assertEqual(run_units.slots_of({}, self.overrides()["org/game"]), run_units.DEFAULT_SLOTS)
+        (folder / "town" / ".agent-desk.json").write_text(json.dumps({"worktree": {"mode": "branch"}}))
+        self.assertEqual(hold.pool_size("org/town", folder / "town"), 1)
+        self.slots("org/town", "worktree=branch")
+        self.assertEqual(self.overrides(), {"org/game": {"worktree": "branch"}})
+        self.slots("org/town", "worktree=worktrees")
+        self.assertEqual(hold.pool_size("org/town", folder / "town"), 5)
+        self.assertEqual(hold.worktree_mode("org/town", folder / "town"), "worktrees")
+        self.slots("org/game", "--reset", "worktree")
+        self.assertEqual(self.overrides(), {"org/town": {"worktree": "worktrees"}})
+        for args in (["worktree=one"], ["worktree=3"], ["agent=branch"]):
+            self.assertEqual(self.slots("org/game", *args)[0], 2, args)
 
     def test_mode_changes_and_resume_keep_every_project_s_overrides(self):
         self.slots("org/game", "agent=1")

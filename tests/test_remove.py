@@ -47,7 +47,7 @@ class RemoveTest(RemoveCase):
         self.assertTrue(all(self.counts(OLD).values()))
         out, _ = self.remove(OLD)
         self.assertEqual([line[2:] for line in out.splitlines() if line.startswith("- ")],
-                         ["check", "store", "files", "hold", "projects", "backup"])
+                         ["check", "store", "files", "worktrees", "hold", "projects", "backup"])
         self.assertEqual(set(self.counts(OLD).values()), {0})
         self.assertEqual(self.other_rows(), others)
         self.assertEqual(self.removed_events(), [(None, json.dumps({"repo": OLD}))])
@@ -82,11 +82,31 @@ class RemoveTest(RemoveCase):
         self.assertEqual(self.git("-C", str(self.checkout), "remote", "get-url", "origin").strip(),
                          "git@github.com:org/game.git")
 
+    def test_it_deletes_the_check_slots_and_prunes_their_git_records(self):
+        self.check_slots()
+        worktree = self.root / "game-issue-2"
+        self.git("-C", str(self.checkout), "worktree", "add", "--quiet", "-b", "agent/issue-2", str(worktree))
+        out, _ = self.remove(OLD)
+        self.assertIn(f"Deleted check slot 1's worktree and lock, org__game-slot-1, from {self.work} and pruned "
+                      "its git record.", out)
+        self.assertIn("Deleted check slot 2's worktree, lock, and set-up mark, org__game-slot-2,", out)
+        self.assertEqual(self.work_tree(), ["org__game-x-slot-1", "org__game-x-slot-1.lock"])
+        self.assertEqual(self.worktree_records(), ["game-issue-2", "org__game-x-slot-1"])
+        self.assertTrue(worktree.is_dir())
+
     def test_a_dry_run_prints_each_step_and_changes_nothing(self):
         self.backup_repo()
+        self.check_slots()
         before = (self.counts(OLD), self.state_tree(), self.projects.read_text(),
-                  (self.state / "hold.json").read_bytes(), (self.state / "chore-repeat.json").read_bytes())
+                  (self.state / "hold.json").read_bytes(), (self.state / "chore-repeat.json").read_bytes(),
+                  self.work_tree(), self.worktree_records())
         out, _ = self.remove("--dry-run", OLD)
+        self.assertIn(f"Would delete check slot 1's worktree and lock, org__game-slot-1, from {self.work} and "
+                      "prune its git record.", out)
+        self.assertIn("Would delete check slot 2's worktree, lock, and set-up mark, org__game-slot-2,", out)
+        # The worktrees left for the user leave out the slots the step would delete.
+        self.assertNotIn("org__game-slot-", out.split("Left the main checkout", 1)[1])
+        self.assertIn(str(self.work / "org__game-x-slot-1"), out.split("Left the main checkout", 1)[1])
         self.assertIn(f"Removing {OLD} (dry run)", out)
         self.assertIn(f"Would delete {OLD} from the store (", out)
         self.assertIn("Would delete merges/org__game.json.", out)
@@ -97,8 +117,8 @@ class RemoveTest(RemoveCase):
         self.assertIn("with git rm and commit it.", out)
         self.assertIn("Changed nothing.", out)
         self.assertEqual((self.counts(OLD), self.state_tree(), self.projects.read_text(),
-                          (self.state / "hold.json").read_bytes(), (self.state / "chore-repeat.json").read_bytes()),
-                         before)
+                          (self.state / "hold.json").read_bytes(), (self.state / "chore-repeat.json").read_bytes(),
+                          self.work_tree(), self.worktree_records()), before)
         self.assertTrue((self.data / "org" / "game").exists())
         self.assertEqual(self.removed_events(), [])
 
@@ -138,7 +158,7 @@ class RefusalTest(RemoveCase):
     def test_a_check_hold_keeps_queued_goes_with_the_project(self):
         desk = self.store()
         check = desk.check_queue(OLD, "agent/issue-1", "b" * 40)
-        desk.check_waits(check, "mode", "Resume")
+        desk.check_waits(check, "mode", "you to press Resume")
         out, _ = self.remove(OLD)
         self.assertIn("1 branch check queued (agent/issue-1), which Hold keeps from starting, so the removal deletes "
                       "each with the project's rows.", out)
@@ -188,6 +208,24 @@ class RerunTest(RemoveCase):
         self.assertIn("Deleted fixes/org__game.tsv.", out)
         self.assertNotIn(OLD, self.projects.read_text())
         self.assertFalse((fixes / "org__game.tsv").exists())
+
+
+    def test_a_rerun_after_a_failed_worktrees_step_finishes_what_is_left(self):
+        self.check_slots()
+        # A folder the delete can't empty stops the step partway through slot 1's worktree.
+        stuck = self.work / "org__game-slot-1" / "target"
+        stuck.chmod(0o500)
+        self.addCleanup(lambda: stuck.exists() and stuck.chmod(0o700))
+        _, err = self.remove(OLD, status=1)
+        self.assertIn("stopped at worktrees:", err)
+        self.assertIn(OLD, self.projects.read_text())
+        stuck.chmod(0o700)
+        out, _ = self.remove(OLD)
+        self.assertIn("Deleted check slot 1's worktree and lock", out)
+        self.assertIn("Deleted check slot 2's worktree, lock, and set-up mark", out)
+        self.assertEqual(self.work_tree(), ["org__game-x-slot-1", "org__game-x-slot-1.lock"])
+        self.assertEqual(self.worktree_records(), ["org__game-x-slot-1"])
+        self.assertNotIn(OLD, self.projects.read_text())
 
 
 if __name__ == "__main__":

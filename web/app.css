@@ -21,27 +21,37 @@
   --button-hover: oklch(0.95 0.006 250);
   --button-border: oklch(0.89 0.01 250);
   --shadow: 0 1px 0 oklch(0.25 0.015 260 / 0.04);
+  /* The black tints both themes share: the backdrop behind an overlay such as the keys sheet or a dialog, the deeper
+     one behind the picture viewer, the shadow under a box that floats over the page and under a tip, the shadow under
+     a bar stuck to the top, and the dark edge on a button with a solid fill. Each stays as light as Primer's, so the
+     page keeps its hairline borders. */
+  --backdrop: oklch(0 0 0 / 0.5);
+  --backdrop-deep: oklch(0 0 0 / 0.8);
+  --shadow-float: 0 8px 24px oklch(0 0 0 / 0.2);
+  --shadow-tip: 0 4px 12px oklch(0 0 0 / 0.2);
+  --shadow-sticky: 0 1px 3px oklch(0 0 0 / 0.08);
+  --solid-edge: oklch(0 0 0 / 0.15);
 
   /* Status: links and the selection, success, danger, attention, and done. */
   --accent: oklch(0.55 0.16 255);
-  --success: oklch(0.56 0.13 155);
+  --success: oklch(0.5 0.13 155);
   --error: oklch(0.57 0.19 25);
-  --warning: oklch(0.6 0.13 80);
+  --warning: oklch(0.54 0.13 80);
   --done: oklch(0.54 0.18 300);
   --gauge-ok: oklch(0.58 0.08 155);
 
-  /* The groups. */
-  --runners: oklch(0.66 0.17 50);
-  --needs: oklch(0.58 0.19 25);
-  --merging: oklch(0.58 0.11 195);
-  --queued: oklch(0.62 0.13 80);
-  --open: oklch(0.56 0.16 255);
+  /* The groups, dark enough that their headings and notes keep AA contrast on the page and the panel. */
+  --runners: oklch(0.56 0.17 50);
+  --needs: oklch(0.56 0.19 25);
+  --merging: oklch(0.52 0.11 195);
+  --queued: oklch(0.54 0.13 80);
+  --open: oklch(0.54 0.16 255);
   --design: oklch(0.55 0.18 295);
-  --ideas: oklch(0.57 0.13 155);
+  --ideas: oklch(0.52 0.13 155);
   --backlog: oklch(0.55 0.07 285);
   --blocked: oklch(0.55 0.05 60);
   --merged: oklch(0.55 0.03 260);
-  --chores: oklch(0.58 0.17 350);
+  --chores: oklch(0.56 0.17 350);
   --github: oklch(0.52 0.08 240);
 
   /* Each project's chip and tab, by its place on the page: teal, magenta, amber, green, indigo, and red, dark enough
@@ -218,7 +228,7 @@ button {
 }
 
 button:hover { background: var(--button-hover); }
-button.primary { background: var(--solid-open); border-color: oklch(0 0 0 / 0.15); color: #ffffff; }
+button.primary { background: var(--solid-open); border-color: var(--solid-edge); color: #ffffff; }
 button.primary:hover { background: var(--solid-open-hover); }
 button.danger { color: var(--error); }
 button.small { height: 24px; padding: 0 8px; font-size: 12px; }
@@ -313,6 +323,14 @@ kbd {
 .runners-table td.slots button { height: 20px; min-width: 20px; padding: 0 6px; font-size: 12px; line-height: 1; }
 .runners-table td.slots .slot-count { min-width: 2ch; text-align: center; font: 12px var(--mono);
   font-variant-numeric: tabular-nums; }
+/* A project's worktree mode switch: Worktrees and Branch joined into one control, the pressed one in the accent. */
+.runners-table td.slots .worktree-modes { display: inline-flex; }
+.runners-table td.slots .worktree-modes button { position: relative; border-radius: 0; }
+.runners-table td.slots .worktree-modes button + button { margin-left: -1px; }
+.runners-table td.slots .worktree-modes button:first-child { border-radius: 4px 0 0 4px; }
+.runners-table td.slots .worktree-modes button:last-child { border-radius: 0 4px 4px 0; }
+.runners-table td.slots .worktree-modes button[aria-pressed="true"] { z-index: 1; border-color: var(--accent);
+  color: var(--accent); }
 .runners-table tr.pressable { cursor: pointer; }
 .runners-table tr.pressable:hover td, .runners-table tr.pressable:focus-within td { background: var(--hover); }
 .runners-table tr.pressable:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -365,7 +383,7 @@ kbd {
 .history-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .history .search { margin-bottom: 12px; background: var(--panel); }
 /* The headings stick below the search box, which sticks 16px above the column's padding and stands 57px tall. */
-.history-table th { position: sticky; top: 41px; background: var(--panel); text-align: left; }
+.history-table th { position: sticky; top: 41px; padding-inline: 0; background: var(--panel); text-align: left; }
 .history-table th button {
   height: auto;
   padding: 4px 2px;
@@ -376,7 +394,7 @@ kbd {
   font: 600 12px var(--sans);
 }
 .history-table th.cost, .history-table td.cost { text-align: right; }
-/* The Item column takes what the others leave: Time fits a date and a time, as `May 31 10:08 PM`, Project the chip of a
+/* The Item column takes what the others leave: Time fits a date and a time, as `May 31 20:47`, Project the chip of a
    name up to about a dozen characters, and Number two four-digit numbers and the arrow between them, as
    `#1985 → #1986`, measured in the numbers' own font. */
 .history-table th.at { width: 8.5em; }
@@ -391,8 +409,13 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The Time cell and its heading start past the selected row's 3px bar, so the bar never covers the time's first digit. */
+.history-table td:first-child, .history-table th:first-child button { padding-left: 8px; }
 .history-table tbody tr { cursor: pointer; }
 .history-table tbody tr:hover { background: var(--button-hover); }
+/* The row whose card the detail view shows looks like the list's selected card, under the pointer too. */
+.history-table tbody tr.selected { background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  box-shadow: inset 3px 0 var(--accent); }
 .history-table .time { color: var(--muted); }
 .history-pages { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
 
@@ -476,6 +499,7 @@ kbd {
   font-size: 12px;
 }
 .box-row, .item, .empty { border-top: 1px solid var(--border-muted); }
+
 .empty { padding: 10px 16px; color: var(--muted); }
 
 .box-row {
@@ -486,7 +510,20 @@ kbd {
 }
 
 .box-row .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
-.box-row .details { margin-left: auto; }
+/* A check's row, a button that folds or opens the log under it, with a caret that shows which. */
+button.check-row {
+  width: 100%;
+  height: auto;
+  border: 0;
+  border-top: 1px solid var(--border-muted);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  font-weight: 400;
+  text-align: left;
+}
+button.check-row:hover { background: var(--button-hover); }
+.check-row .caret { flex: none; width: 10px; color: var(--muted); }
 
 .item {
   display: flex;
@@ -509,11 +546,16 @@ kbd {
 .item.drop-below { box-shadow: inset 0 -2px var(--accent); }
 .item.selected.drop-above { box-shadow: inset 3px 0 var(--accent), inset 0 2px var(--accent); }
 .item.selected.drop-below { box-shadow: inset 3px 0 var(--accent), inset 0 -2px var(--accent); }
-/* A narrow row gives way in turn: its labels clip first, then its title, down to its first words; its state, runner,
+/* A narrow row gives way in turn: its labels drop first, then its title, down to its first words; its state, runner,
    note column, and time keep their room. */
 .item .text { flex: 0 1 auto; min-width: min(12em, 35%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-weight: 600; }
-.item .tags { display: flex; flex: 0 1000 auto; gap: 8px; min-width: 0; overflow: hidden; }
+/* The labels wrap inside a box one chip tall (an 18px line and its 1px borders), so a label that doesn't fit moves to
+   the hidden second line whole instead of showing a cut piece. The empty first item cancels the gap after it and lets
+   even the first label wrap, since a flex line always keeps its first item. */
+.item .tags { display: flex; flex: 0 1000 auto; flex-wrap: wrap; gap: 8px; min-width: 0; height: 20px;
+  overflow: hidden; }
+.item .tags::before { content: ""; width: 0; height: 20px; margin-right: -8px; }
 /* Notes take a column at the row's right, as wide as the list's longest note up to a cap, so they line up from row to
    row; a longer one clips, and its tooltip holds the rest. The time after it keeps one width, so the column's right
    edge lines up too. The column takes at most 32% of a row, the same in every row, and a list too narrow for it
@@ -566,8 +608,11 @@ kbd {
 }
 
 .list.detailed .item > .more.empty, .list.detailed .item .tags:empty { display: none; }
-.list.detailed .item .tags { order: -1; }
-.list.detailed .item .note-cell { display: flex; flex: 0 1 auto; width: auto; min-width: 0; max-width: none;
+/* On line 2 the note gives way first: the labels keep their width, and a long note clips to its ellipsis, while its
+   tooltip and the card's detail hold the rest. Line 2 doesn't drop labels the way a Compact row does. */
+.list.detailed .item .tags { order: -1; flex: 0 1 auto; flex-wrap: nowrap; height: auto; }
+.list.detailed .item .tags::before { content: none; }
+.list.detailed .item .note-cell { display: flex; flex: 0 1000 auto; width: auto; min-width: 0; max-width: none;
   margin-left: 0; padding-left: 0; }
 /* The project and number take columns of their own, so titles line up whatever the project's name. */
 .item .chip-cell { flex: none; width: var(--chip-width, 14ch); font-size: 12px; }
@@ -753,20 +798,28 @@ kbd {
   }
 }
 
-/* Above the sticky search box, group headings, tab strips, and Files Changed bar (z-index 1 to 3), below hovercards
-   and tips.
-   The sheet centres when it fits and starts at the top, scrolling inside the backdrop, when the window is shorter. */
-.help {
-  position: fixed;
+/* The modal dialog fills the window over its backdrop, so a click anywhere lands on it. The sheet centres when it fits
+   and starts at the top, scrolling inside the dialog, when the window is shorter. */
+.help:modal {
+  box-sizing: border-box;
   inset: 0;
-  z-index: 10;
   display: grid;
   place-items: safe center;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
   padding: 16px;
+  border: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  background: rgb(0 0 0 / 0.35);
+  background: transparent;
+  color: var(--fg);
+  outline: none;
 }
+
+.help::backdrop { background: var(--backdrop); }
 
 /* The sections flow into as many columns at least 16rem wide as the window fits, and a section never splits across
    two, so the sheet stands as tall as its tallest column. */
@@ -779,7 +832,7 @@ kbd {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
+  box-shadow: var(--shadow-float);
 }
 
 .help section {
@@ -812,14 +865,21 @@ kbd {
   max-width: min(420px, calc(100vw - 32px));
 }
 
+/* A toast's text keeps the page's color, which the .success and .error classes on it would change. */
 .toast {
   padding: 12px 16px;
   border: 1px solid var(--border);
-  border-left: 4px solid var(--needs);
+  border-left: 4px solid var(--accent);
   border-radius: 6px;
   background: var(--bg);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.15);
+  color: var(--fg);
+  box-shadow: var(--shadow-float);
 }
+
+/* The left edge gives the toast's tone: green for a finished action, red for an error, and blue for a notice. */
+.toast.success { border-left-color: var(--success); }
+.toast.error { border-left-color: var(--error); }
+.toast.info { border-left-color: var(--accent); }
 
 /* A link's hovercard, as GitHub shows over a link to an issue or a PR: the project and date, then the state's icon,
    title, and number, the start of the description in three lines at most, and the labels. */
@@ -835,7 +895,7 @@ kbd {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
+  box-shadow: var(--shadow-float);
   font-size: 12px;
 }
 

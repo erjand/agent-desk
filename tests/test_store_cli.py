@@ -4,6 +4,7 @@ agent-desk label."""
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import hold  # noqa: E402
 import store  # noqa: E402
+import store_cli  # noqa: E402
 from test_store import REPO, StoreCase  # noqa: E402
 
 
@@ -86,7 +88,7 @@ class CommandTest(StoreCase):
         self.assertEqual(self.events(last), [(None, "queue-sorted")])
         status, out, err = self.cli("queue", "order", "3", "--sort")
         self.assertEqual((status, out), (1, ""))
-        self.assertIn("--sort sorts the whole order, so it takes no issue", err)
+        self.assertIn("--sort sorts the whole order, so it doesn't take an issue", err)
         for argv in (("--sort", "--top"), ("3", "--to", "1", "--sort")):
             with self.subTest(argv=argv), mock.patch("sys.stderr", io.StringIO()):
                 with self.assertRaises(SystemExit) as stopped:
@@ -181,7 +183,7 @@ class CommandTest(StoreCase):
         for argv, said in ((("--duplicate-of", "9"), f"{REPO} has no issue #9."),
                            (("--duplicate-of", "2"), f"{REPO} has no issue #2."),
                            (("--duplicate-of", "1"), "#1 can't be a duplicate of itself."),
-                           (("--reason", "duplicate"), "takes --duplicate-of"),
+                           (("--reason", "duplicate"), "needs --duplicate-of"),
                            (("--reason", "not-planned", "--duplicate-of", "2"), "can't go with --reason not-planned")):
             with self.subTest(argv=argv):
                 status, out, err = self.cli("issue", "close", "1", *argv, "--comment", "Same bug.")
@@ -282,6 +284,41 @@ class CommandTest(StoreCase):
         board = self.store.board(REPO)
         self.assertEqual(([one["status"] for one in board["runs"]], board["asked"]), (["requested"], []))
 
+    def test_view_lists_each_linked_picture_once_with_its_file_or_as_missing(self):
+        shot, pasted, missing, gone = (letter * 64 for letter in "abcd")
+        files = Path(self.folder.name) / "assets"
+        files.mkdir()
+        for digest in (shot, pasted, gone):
+            (files / f"{digest}.jpg").write_bytes(b"jpeg")
+            self.store.db.execute("INSERT INTO assets (hash, project, number, path) VALUES (?, ?, NULL, ?)",
+                                  (digest, REPO, str(files / f"{digest}.jpg")))
+        (files / f"{gone}.jpg").unlink()
+        imported = "https://github.com/org/game/blob/pr-assets/1/shot.png?raw=true"
+        self.cli("issue", "create", "--title", "Paint", "--body",
+                 f"![after](/api/asset/{pasted})\n![before](/api/asset/{shot})\n![again](/api/asset/{pasted})\n"
+                 f"![imported]({imported})")
+        self.cli("issue", "comment", "1", "--body", f"![lost](/api/asset/{missing}) ![shot](/api/asset/{shot})"
+                                                    f" ![gone](http://localhost:7480/api/asset/{gone})")
+        listed = [{"hash": pasted, "path": str(files / f"{pasted}.jpg")},
+                  {"hash": shot, "path": str(files / f"{shot}.jpg")},
+                  {"hash": missing, "path": None}, {"hash": gone, "path": None}]
+
+        status, out, _ = self.cli("issue", "view", "1")
+        self.assertEqual(status, 0)
+        self.assertTrue(out.endswith(f"\n\nPictures:\n- {pasted} {files / pasted}.jpg\n- {shot} {files / shot}.jpg\n"
+                                     f"- {missing} missing\n- {gone} missing"), out)
+        self.assertEqual(json.loads(self.cli("issue", "view", "1", "--json", "number,pictures")[1]),
+                         {"number": 1, "pictures": listed})
+        self.assertEqual(json.loads(self.cli("issue", "list", "--json", "pictures")[1]), [{"pictures": listed}])
+
+        self.cli("review", "create", "--branch", "agent/issue-1", "--title", "Paint it", "--body", "No pictures")
+        status, out, _ = self.cli("review", "view", "2")
+        self.assertEqual(status, 0)
+        self.assertNotIn("Pictures:", out)
+        self.assertEqual(json.loads(self.cli("review", "view", "2", "--json", "pictures")[1]), {"pictures": []})
+        self.cli("review", "comment", "2", "--body", f"![shot](/api/asset/{shot})")
+        self.assertTrue(self.cli("review", "view", "2")[1].endswith(f"\n\nPictures:\n- {shot} {files / shot}.jpg"))
+
     def test_edit_replaces_a_comments_body_by_the_id_view_prints(self):
         self.cli("issue", "create", "--title", "One")
         self.cli("issue", "comment", "1", "--body", "Use blue")
@@ -337,7 +374,7 @@ class CommandTest(StoreCase):
         last = self.store.last_event()
         status, _, err = self.cli("issue", "create", "--title", "Child", "--label", "serial", "--parent", "1",
                                   "--blocked-by", "9")
-        self.assertEqual((status, err), (1, "agent-desk: org/game has no item #9."))
+        self.assertEqual((status, err), (1, "agent-desk: #9 isn't an issue in org/game."))
         self.assertEqual((self.store.last_event(), json.loads(self.cli("issue", "list", "--json", "number")[1])),
                          (last, [{"number": 1}]))
         self.assertEqual(self.cli("issue", "create", "--title", "Child", "--parent", "1", "--blocked-by", "1"),
@@ -345,11 +382,83 @@ class CommandTest(StoreCase):
         child = self.store.item(REPO, 2)
         self.assertEqual((child["parent"]["number"], [one["number"] for one in child["blockedBy"]]), (1, [1]))
 
+    def refused(self, *argv):
+        """What a command that the store refuses said, checked to have exited 1 and written no event."""
+        last = self.store.last_event()
+        status, out, err = self.cli(*argv)
+        self.assertEqual((status, out, self.store.last_event()), (1, "", last))
+        return err.removeprefix("agent-desk: ")
+
+    def test_a_create_refuses_a_link_to_itself_or_to_a_review(self):
+        self.cli("issue", "create", "--title", "First")
+        self.cli("review", "create", "--branch", "agent/x", "--title", "A review")
+        self.assertEqual(self.refused("issue", "create", "--title", "Self", "--blocked-by", "3"),
+                         "#3 can't block itself.")
+        self.assertEqual(self.refused("issue", "create", "--title", "Self", "--parent", "3"),
+                         "#3 can't be its own parent.")
+        self.assertEqual(self.refused("issue", "create", "--title", "Under", "--blocked-by", "2"),
+                         "#2 isn't an issue in org/game.")
+        self.assertEqual(self.refused("issue", "create", "--title", "Under", "--parent", "2"),
+                         "#2 isn't an issue in org/game.")
+        self.assertEqual(json.loads(self.cli("issue", "list", "--json", "number")[1]), [{"number": 1}])
+
+    def test_an_edit_refuses_a_knot_in_the_dependency_tree_and_writes_nothing(self):
+        for title in ("Top", "Middle", "Bottom"):
+            self.cli("issue", "create", "--title", title)
+        self.cli("issue", "edit", "2", "--parent", "1")
+        self.cli("issue", "edit", "3", "--parent", "2")
+        self.cli("review", "create", "--branch", "agent/x", "--title", "A review")
+        self.assertEqual(self.refused("issue", "edit", "1", "--title", "Renamed", "--add-blocked-by", "1"),
+                         "#1 can't block itself.")
+        self.assertEqual(self.refused("issue", "edit", "1", "--parent", "1"), "#1 can't be its own parent.")
+        self.assertEqual(self.refused("issue", "edit", "1", "--parent", "3"),
+                         "#3 is under #1 among its sub-issues, so making it the parent would make a loop.")
+        self.assertEqual(self.refused("issue", "edit", "1", "--add-blocked-by", "4"),
+                         "#4 isn't an issue in org/game.")
+        self.assertEqual(self.refused("issue", "edit", "1", "--parent", "4"), "#4 isn't an issue in org/game.")
+        self.assertEqual(self.refused("issue", "edit", "1", "--add-blocked-by", "3", "--add-blocked-by", "1"),
+                         "#1 can't block itself.")
+        top = self.store.item(REPO, 1)
+        self.assertEqual((top["title"], top["parent"], top["blockedBy"]), ("Top", None, []))
+
+    def test_an_edit_still_takes_a_sound_parent_and_a_blocker_cycle(self):
+        for title in ("One", "Two", "Three"):
+            self.cli("issue", "create", "--title", title)
+        self.cli("issue", "edit", "2", "--parent", "1")
+        self.assertEqual(self.cli("issue", "edit", "3", "--parent", "2")[0], 0)
+        self.assertEqual(self.cli("issue", "edit", "2", "--parent", "3")[2],
+                         "agent-desk: #3 is under #2 among its sub-issues, so making it the parent would make a loop.")
+        self.assertEqual(self.cli("issue", "edit", "3", "--parent", "1")[0], 0)
+        self.assertEqual(self.cli("issue", "edit", "1", "--add-blocked-by", "2")[0], 0)
+        self.assertEqual(self.cli("issue", "edit", "2", "--add-blocked-by", "1")[0], 0)
+        self.assertEqual([one["number"] for one in self.store.item(REPO, 1)["subIssues"]], [2, 3])
+        self.assertEqual([one["number"] for one in self.store.item(REPO, 2)["blockedBy"]], [1])
+
+    def test_edit_moves_an_issues_blockers_and_sets_or_clears_its_parent(self):
+        for title in ("Parent", "Other parent", "Child", "Blocker"):
+            self.cli("issue", "create", "--title", title)
+        self.assertEqual(self.cli("issue", "edit", "3", "--parent", "1", "--add-blocked-by", "4")[0], 0)
+        self.cli("issue", "edit", "3", "--parent", "2", "--remove-blocked-by", "4")
+        child = self.store.item(REPO, 3)
+        self.assertEqual((child["parent"]["number"], child["blockedBy"]), (2, []))
+        last = self.store.last_event()
+        self.assertEqual(self.cli("issue", "edit", "3", "--remove-parent"), (0, "", ""))
+        self.assertIsNone(self.store.item(REPO, 3)["parent"])
+        self.assertEqual(self.events(last), [(3, "link-removed")])
+        # An issue without a parent takes --remove-parent without a change.
+        self.assertEqual(self.cli("issue", "edit", "3", "--remove-parent"), (0, "", ""))
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            self.cli("issue", "edit", "3", "--parent", "1", "--remove-parent")
+
     def test_an_issue_command_refuses_a_review_and_a_missing_item(self):
         self.cli("review", "create", "--branch", "agent/x", "--title", "A review")
         status, _, err = self.cli("issue", "close", "1")
         self.assertEqual((status, err), (1, "agent-desk: org/game has no issue #1."))
-        self.assertEqual(self.cli("review", "view", "agent/none")[0], 1)
+        # A view tells a missing item, status 4, from a read that failed, status 1.
+        self.assertEqual(self.cli("issue", "view", "1")[0], 4)
+        self.assertEqual(self.cli("review", "view", "agent/none")[0], 4)
+        with mock.patch.object(store_cli.Store, "item", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.cli("review", "view", "1"), (1, "", "agent-desk: database is locked"))
         self.assertEqual(self.store.item(REPO, 1)["state"], "OPEN")
 
     def test_the_plain_output_reads_without_json(self):
@@ -376,6 +485,42 @@ class CommandTest(StoreCase):
             self.assertEqual(status, 1, color)
             self.assertIn("isn't a color", err)
         self.assertEqual(self.store.label_colors(REPO), {})
+
+    def test_a_deleted_label_leaves_the_list_and_records_its_event(self):
+        self.store.import_label_colors(REPO, {"bug": "d73a4a", "wontfix": "ffffff"})
+        self.store.set_label_color("org/other", "wontfix", "ffffff")
+        last = self.store.last_event()
+        self.assertEqual(self.cli("label", "delete", "wontfix", "--yes"), (0, "", ""))
+        self.assertEqual(self.cli("label", "list"), (0, "bug\t#d73a4a", ""))
+        self.assertEqual(self.store.label_colors("org/other"), {"wontfix": "ffffff"})
+        events = self.store.events_since(last)
+        self.assertEqual([(event["project"], event["type"], event["payload"]) for event in events],
+                         [(REPO, "label-deleted", {"label": "wontfix"})])
+
+    def test_a_label_an_item_carries_stays_and_the_refusal_names_the_items(self):
+        self.store.import_label_colors(REPO, {"wontfix": "ffffff", "good first issue": "7057ff"})
+        self.cli("issue", "create", "--title", "Open", "--label", "wontfix", "--label", "good first issue")
+        self.cli("issue", "create", "--title", "Closed", "--label", "wontfix")
+        self.cli("issue", "close", "2")
+        self.store.create(REPO, "review", "Paint", labels=["wontfix"], branch="agent/issue-1")
+        last = self.store.last_event()
+        status, out, err = self.cli("label", "delete", "wontfix")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("wontfix is still on #1, #2, and #3; remove it from them first with agent-desk issue edit <n> or"
+                      " agent-desk review edit <n> --remove-label wontfix.", err)
+        status, _, err = self.cli("label", "delete", "good first issue")
+        self.assertIn("good first issue is still on #1; remove it first with agent-desk issue edit <n>"
+                      " --remove-label 'good first issue'.", err)
+        self.assertEqual(self.store.label_colors(REPO), {"good first issue": "7057ff", "wontfix": "ffffff"})
+        self.assertEqual(self.store.last_event(), last)
+
+    def test_deleting_a_label_the_project_lacks_names_the_label_and_the_project(self):
+        self.store.set_label_color("org/other", "wontfix", "ffffff")
+        last = self.store.last_event()
+        status, _, err = self.cli("label", "delete", "wontfix")
+        self.assertEqual(status, 1)
+        self.assertIn(f"{REPO} has no label wontfix.", err)
+        self.assertEqual(self.store.last_event(), last)
 
     def test_the_project_takes_its_checkout_from_the_projects_file(self):
         store.PROJECTS.write_text(f"org/other /elsewhere\n{REPO} /home/me/game\n")

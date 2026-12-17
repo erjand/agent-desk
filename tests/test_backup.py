@@ -139,6 +139,24 @@ class ExportTest(BackupCase):
         self.assertIn("nothing to back up", lines[0])
         self.assertFalse(self.data.exists())
 
+    def test_a_missing_folder_is_created_private_under_a_loose_umask(self):
+        self.fill()
+        previous = os.umask(0o022)
+        try:
+            backup.backup(self.database, self.data, CLOCK)
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.data.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.commits(), 1)
+
+    def test_an_existing_repository_keeps_its_mode(self):
+        self.data.mkdir()
+        self.git("init", "--quiet")
+        self.data.chmod(0o755)
+        self.fill()
+        backup.backup(self.database, self.data, CLOCK)
+        self.assertEqual(self.data.stat().st_mode & 0o777, 0o755)
+
     def test_a_folder_of_other_files_is_refused(self):
         self.data.mkdir()
         (self.data / "notes.txt").write_text("mine")
@@ -475,6 +493,13 @@ class RestoreTest(BackupCase):
         self.addCleanup(before.close)
         self.assertEqual((before.label_colors(REPO), before.label_colors(OTHER)), ({}, {}))
         self.assertEqual(backup.counts(older / "desk.sqlite"), backup.counts(self.database))
+
+    def test_a_deleted_label_stays_deleted_through_a_backup_and_restore(self):
+        self.store.import_label_colors(REPO, {"bug": "d73a4a", "wontfix": "ffffff"})
+        self.store.delete_label(REPO, "wontfix")
+        backup.backup(self.database, self.data, CLOCK)
+        backup.restore(self.data, self.target)
+        self.assertEqual(self.restored().label_colors(REPO), {"bug": "d73a4a"})
 
     def test_a_sent_line_comment_comes_back_sent_and_a_waiting_one_waiting(self):
         review = self.store.create(REPO, "review", "Paint", branch="agent/issue-8")

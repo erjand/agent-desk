@@ -1,6 +1,7 @@
 """Tests for scripts/run_tests.py, which runs the Python test modules in parallel worker processes. They run it on a
 temporary folder of small test modules."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,11 +46,21 @@ import os
 
 os._exit(3)
 """
+LEAKING = """
+import os
+import tempfile
+import unittest
+
+class LeakTest(unittest.TestCase):
+    def test_leaves_a_folder(self):
+        self.assertTrue(os.path.basename(tempfile.gettempdir()).startswith("test_leak."))
+        tempfile.mkdtemp(prefix="left-")
+"""
 
 
-def run(folder, *args):
+def run(folder, *args, env=None):
     return subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "run_tests.py"), "-s", str(folder), *args],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=env)
 
 
 class RunTestsTest(unittest.TestCase):
@@ -88,6 +99,19 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("test_crash failed: 0 tests in ", done.stdout)
         self.assertIn("exit status 3", done.stdout)
         self.assertTrue(done.stdout.endswith("\nFAILED (errors=1, skipped=1)\n"), done.stdout)
+
+    def test_a_part_that_leaves_an_entry_in_its_temp_folder_fails_and_the_folder_still_goes(self):
+        self.write("test_pass", PASSING)
+        self.write("test_leak", LEAKING)
+        tmp = self.folder / "tmp"
+        tmp.mkdir()
+        done = run(self.folder, env={**os.environ, "TMPDIR": str(tmp)})
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertRegex(done.stdout, r"\nERROR: test_leak\.LeakTest left 1 entry in its temp folder, which its tests "
+                                      r"should remove when they end: left-\w+\n")
+        self.assertIn("test_leak: 1 test in ", done.stdout)
+        self.assertTrue(done.stdout.endswith("\nFAILED (errors=1, skipped=1)\n"), done.stdout)
+        self.assertEqual(list(tmp.iterdir()), [])
 
     def test_it_runs_only_the_modules_named(self):
         self.write("test_pass", PASSING)

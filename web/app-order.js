@@ -17,7 +17,7 @@ export const SORTED = new Set(['queued', 'open', 'blocked', 'design', 'backlog',
 /** The Sort button's tooltip on a group's heading. */
 export function sortTitle(stage) {
   return stage === 'queued' ? SORT_TITLE
-    : `Sort ${STAGE_NAMES[stage]} by number, highest first, replacing the order set by hand`
+    : `Sort ${STAGE_NAMES[stage]} by number, highest first. This replaces the order you set by hand`
 }
 
 /** What a group's confirm asks before its sort runs. */

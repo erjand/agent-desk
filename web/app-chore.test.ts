@@ -81,7 +81,7 @@ test('a chore\'s page reads its text, then shows its description, its skill and 
 
 test('a chore whose skill Claude Code can\'t find shows the warning in place of the text, and no profile heading',
   async () => {
-    const warning = 'Warning: Claude Code finds no skill named gone, so the gone chore fails each run.'
+    const warning = 'Warning: Claude Code finds no skill named gone, so the gone chore fails.'
     const { tree } = await drawn('gone', { name: 'gone', description: '', html: '', path: '', warning, profile: null,
       profilePath: null })
     const elements = all(tree)

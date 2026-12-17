@@ -1,5 +1,5 @@
 """Tests for agent-desk/lib/merges.py, which merges the queued reviews in local git, each tested against the main it
-lands on. The rules run on plain values; the ticks run git against temporary repositories and a temporary store."""
+lands on. The ticks run git against temporary repositories and a temporary store."""
 
 import copy
 import io
@@ -8,202 +8,92 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import fixes  # noqa: E402
+import merge_rules  # noqa: E402
 import merges  # noqa: E402
 import store  # noqa: E402
-
-NOW = 1_800_000_000
-MAIN = "m1"
-REPO = "owner/repo"
-
-
-def pr(state="OPEN", mergeable="MERGEABLE", draft=False, branch="agent/issue-7", head="h1", base="main"):
-    return {"state": state, "isDraft": draft, "mergeable": mergeable, "headRefOid": head, "baseRefName": base,
-            "headRefName": branch, "title": "Add the thing"}
-
-
-def check(status="passed", name="test", attempt=1):
-    return {"name": name, "status": status, "attempt": attempt}
-
-
-def decide(one=None, found=(check(),), has_main=True, item=None, testing=True):
-    return merges.decide(one or pr(), list(found), has_main, MAIN, item or {}, testing)
-
-
-def fix_step(one=None, starts=(), active=(), item=None, chosen=None, cause=merges.CONFLICTS):
-    return merges.fix_step(one or pr(mergeable="CONFLICTING"), 1, list(starts), set(active), MAIN,
-                           {} if item is None else item, NOW, chosen or fixes.DEFAULTS, cause)
-
-
-class DecideTest(unittest.TestCase):
-    def test_a_review_holding_main_merges_once_its_check_passes(self):
-        self.assertEqual(decide(), ("merge", None))
-
-    def test_a_review_behind_main_takes_main_first(self):
-        self.assertEqual(decide(has_main=False), ("update", None))
-
-    def test_a_review_waits_for_its_check(self):
-        self.assertEqual(decide(found=[check("queued")]), ("wait", "checks starting"))
-        self.assertEqual(decide(found=[check("running")]), ("wait", "checks running"))
-
-    def test_a_head_without_a_check_gets_one_or_merges_in_a_project_without_tests(self):
-        self.assertEqual(decide(found=[]), ("check", None))
-        self.assertEqual(decide(found=[], testing=False), ("merge", None))
-
-    def test_a_failed_check_drops_the_review(self):
-        for status in store.CHECK_FAILURES:
-            self.assertEqual(decide(found=[check(status, attempt=2)]), ("drop", "checks failed"))
-
-    def test_merged_closed_draft_and_gone_reviews_leave(self):
-        self.assertEqual(decide(pr(state="MERGED")), ("drop", None))
-        self.assertEqual(decide(pr(state="CLOSED")), ("drop", "closed"))
-        self.assertEqual(decide(pr(draft=True)), ("drop", "converted to draft"))
-        self.assertEqual(decide(pr(head=None)), ("drop", "its branch agent/issue-7 is gone"))
-        self.assertEqual(decide({"state": "GONE"}), ("drop", "it's no longer in the store"))
-        self.assertEqual(merges.decide(pr(base="local-desk"), [], False, None, {}),
-                         ("drop", "the main checkout has no local-desk branch"))
-
-    def test_a_conflicting_review_goes_to_a_fix(self):
-        self.assertEqual(decide(pr(mergeable="CONFLICTING"), has_main=False), ("fix", merges.CONFLICTS))
-        self.assertEqual(decide(pr(mergeable="UNKNOWN"), has_main=False), ("wait", "git couldn't try the merge"))
-
-    def test_main_that_merged_in_but_did_not_take_drops_the_review(self):
-        self.assertEqual(decide(has_main=False, item={"main": MAIN}), ("drop", "main merge didn't land"))
-
-
-class MainBrokeTest(unittest.TestCase):
-    def test_checks_that_main_broke_go_to_a_fix(self):
-        self.assertEqual(decide(found=[check("failed", attempt=2)], item={"passed": True}), ("fix", merges.BROKE))
-
-    def test_a_failed_re_check_after_main_moved_goes_to_the_fix_without_merging_main_in(self):
-        rechecked = {**check("failed", attempt=2), "recheck": True}
-        self.assertEqual(decide(found=[rechecked], has_main=False), ("fix", merges.BROKE))
-        # A re-check still running leaves the review to its usual steps.
-        self.assertEqual(decide(found=[{**check("running"), "recheck": True}], has_main=False), ("update", None))
-
-    def test_checks_that_failed_before_main_merged_in_drop_the_review(self):
-        self.assertEqual(decide(found=[check("failed")], item={"passed": False}), ("drop", "checks failed"))
-
-    def test_a_head_under_fix_waits_for_it_even_when_main_moves(self):
-        self.assertEqual(decide(has_main=False, item={"passed": True, "brokenHead": "h1"}), ("fix", merges.BROKE))
-
-    def test_a_fixed_head_that_fails_too_drops_the_review(self):
-        item = {"passed": True, "brokenHead": "h0"}
-        self.assertEqual(decide(found=[check("failed")], item=item),
-                         ("drop", f"{merges.BROKE}; auto-fix couldn't make them pass"))
-
-    def test_the_fix_holds_the_queue_and_notes_the_head_it_mends(self):
-        item = {"passed": True}
-        self.assertEqual(fix_step(pr(), item=item, cause=merges.BROKE),
-                         ("wait", f"{merges.BROKE}; auto-fix adapting it to main"))
-        self.assertEqual((item["brokenHead"], item["brokenAt"]), ("h1", NOW))
-
-    def test_a_review_no_fix_will_come_for_leaves_as_its_checks_failed(self):
-        self.assertEqual(fix_step(pr(branch="feature/x"), cause=merges.BROKE), ("drop", "checks failed"))
-
-
-class FixStepTest(unittest.TestCase):
-    def test_a_conflicting_agent_review_holds_the_queue_for_its_fix(self):
-        item = {}
-        self.assertEqual(fix_step(item=item), ("wait", f"{merges.CONFLICTS}; auto-fix resolving"))
-        self.assertEqual((item["conflictHead"], item["conflictAt"]), ("h1", NOW))
-
-    def test_a_fix_that_failed_lets_the_review_go_unless_a_run_still_works_it(self):
-        starts = [(NOW - 600, 1, "h1", MAIN)]
-        self.assertEqual(fix_step(starts=starts), ("drop", f"{merges.CONFLICTS}; auto-fix couldn't resolve them"))
-        self.assertEqual(fix_step(starts=starts, active=[1]), ("wait", f"{merges.CONFLICTS}; auto-fix resolving"))
-
-    def test_a_review_no_fix_will_come_for_leaves_at_once(self):
-        self.assertEqual(fix_step(chosen={"auto": False, "maxTries": 2}), ("drop", merges.CONFLICTS))
-
-    def test_a_conflicting_head_notes_whether_its_checks_passed_for_the_fix_that_follows(self):
-        item = {"brokenHead": "h0", "brokenAt": NOW - 60}
-        merges.fix_step(pr(mergeable="CONFLICTING"), 1, [], set(), MAIN, item, NOW, fixes.DEFAULTS, merges.CONFLICTS,
-                        [check()])
-        self.assertEqual(item, {"conflictHead": "h1", "conflictAt": NOW, "conflicted": True, "passed": True})
-        item = {}
-        merges.fix_step(pr(mergeable="CONFLICTING"), 1, [], set(), MAIN, item, NOW, fixes.DEFAULTS, merges.CONFLICTS,
-                        [check("failed")])
-        self.assertFalse(item["passed"])
-
-    def test_the_cause_names_what_broke_a_queued_reviews_checks(self):
-        state = {"queue": [{"pr": 1, "brokenHead": "h1", "conflicted": True}, {"pr": 2, "brokenHead": "h2"},
-                           {"pr": 3, "conflicted": True}]}
-        self.assertEqual([merges.cause(state, n) for n in (1, 2, 3, 4)], ["conflict", "main", None, None])
-
-    def test_a_review_leaves_once_its_head_has_conflicted_for_fix_wait(self):
-        item = {"conflictHead": "h1", "conflictAt": NOW - merges.FIX_WAIT}
-        self.assertEqual(fix_step(item=item), ("drop", f"{merges.CONFLICTS}; no auto-fix landed in 60 minutes"))
-
-
-def batch(prs=(1, 2), sha="b1", main=MAIN):
-    return {"prs": list(prs), "sha": sha, "main": main, "branch": "merge-queue/1", "base": "main", "at": NOW,
-            "heads": [f"h{n}" for n in prs], "branches": [f"agent/issue-{n}" for n in prs]}
-
-
-class ChooseBatchTest(unittest.TestCase):
-    def test_the_passing_reviews_at_the_head_go_together(self):
-        sights = [(1, pr(), [check()]), (2, pr(), [check()]), (3, pr(), [check("failed")]), (4, pr(), [check()])]
-        self.assertEqual([number for number, _ in merges.choose_batch(sights, "update")], [1, 2])
-
-    def test_a_review_for_another_base_ends_the_batch(self):
-        sights = [(1, pr(), [check()]), (2, pr(base="local-desk"), [check()])]
-        self.assertEqual(merges.choose_batch(sights, "update"), [])
-
-    def test_a_head_ready_to_merge_alone_is_not_batched(self):
-        self.assertEqual(merges.choose_batch([(1, pr(), [check()]), (2, pr(), [check()])], "merge"), [])
-
-    def test_a_review_without_passed_checks_cannot_join(self):
-        for found in ([], [check("running")], [check("failed")]):
-            self.assertFalse(merges.batchable(pr(), found))
-        self.assertFalse(merges.batchable(pr(mergeable="CONFLICTING"), [check()]))
-
-
-class BatchStepTest(unittest.TestCase):
-    def step(self, one=None, main=MAIN, found=(check(),), queue=(1, 2, 3), heads=("h1", "h2")):
-        return merges.batch_step(one or batch(), [{"pr": n} for n in queue], main, list(found), list(heads))
-
-    def test_a_batch_whose_check_passed_lands(self):
-        self.assertEqual(self.step(), ("land", None))
-
-    def test_a_batch_waits_for_its_check(self):
-        self.assertEqual(self.step(found=[check("queued")]), ("wait", "checks starting"))
-        self.assertEqual(self.step(found=[check("running")]), ("wait", "checks running"))
-
-    def test_a_failed_or_cancelled_check_fails_the_batch(self):
-        self.assertEqual(self.step(found=[check("failed")]), ("fail", "checks failed"))
-        self.assertEqual(self.step(found=[]), ("fail", "check never ran"))
-
-    def test_main_moving_or_the_queue_changing_starts_the_batch_again(self):
-        self.assertEqual(self.step(main="m2"), ("abandon", "main moved"))
-        self.assertEqual(self.step(queue=(2, 1)), ("abandon", "the queue changed"))
-
-    def test_a_member_whose_branch_moved_starts_the_batch_again(self):
-        self.assertEqual(self.step(heads=("h1", "h9")), ("abandon", "#2 moved"))
-        self.assertEqual(self.step(heads=("h1", None)), ("abandon", "#2 moved"))
-        unknown = {key: value for key, value in batch().items() if key != "heads"}
-        self.assertEqual(self.step(unknown), ("abandon", "a member moved"))
+from merge_case import NOW, REPO, GitCase, git  # noqa: E402
 
 
 class ShownTest(unittest.TestCase):
-    def test_the_queue_shows_each_review_behind_the_one_before_and_where_main_stands(self):
-        state = {"queue": [{"pr": 1, "note": "checks running"}, {"pr": 2}], "dropped": [
+    def test_the_queue_shows_what_merges_and_waits_since_when_and_where_main_stands(self):
+        state = {"queue": [{"pr": 1, "note": "checks running", "added": NOW - 600, "began": NOW - 60},
+                           {"pr": 2, "added": NOW - 300}], "dropped": [
             {"pr": 3, "reason": "checks failed", "at": NOW, "head": "h3"}]}
         origin = {"ahead": 2, "push": {"state": "ok"}}
         self.assertEqual(merges.shown(state, origin), {
-            "queue": [{"pr": 1, "note": "checks running"}, {"pr": 2, "note": "after #1"}],
+            "queue": [{"pr": 1, "note": "checks running", "state": "merging", "since": NOW - 60},
+                      {"pr": 2, "note": "waiting", "state": "waiting", "since": NOW - 300}],
             "dropped": [{"pr": 3, "reason": "checks failed", "head": "h3"}], "ahead": 2, "push": {"state": "ok"}})
+
+    def test_the_status_prints_main_s_last_move_each_check_slot_and_the_waiting_checks_above_the_queue(self):
+        state = {"queue": [{"pr": 1, "note": "checks starting", "began": NOW - 240}, {"pr": 2, "added": NOW - 4800},
+                           {"pr": 3}], "dropped": []}
+        facts = {"slots": [{"text": "check slot 1: #2 own check, running 6 min", "late": False}],
+                 "waiting": ["check waiting 1 of 1: #1 merge check, asked 19:05"],
+                 "checks": {1: {"state": "queued", "place": 1, "of": 1},
+                            2: {"state": "running", "since": NOW - 360, "late": False}},
+                 "moved": "main last moved 14 min ago, at 18:54, by review #9"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            merges.report(merges.shown(state, slots=facts), False, NOW)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "Main last moved 14 min ago, at 18:54, by review #9.", "Check slot 1: #2 own check, running 6 min.",
+            "Check waiting 1 of 1: #1 merge check, asked 19:05.",
+            "#1 merging 4 min: checks starting · waiting for a check slot",
+            "#2 waiting 1 h 20 min: checks running 6 min", "#3 waiting"])
+        # An empty queue shows no slots.
+        self.assertNotIn("slots", merges.shown({"queue": [], "dropped": []}, slots=facts))
 
     def test_a_stopped_review_carries_its_stop_and_the_reviews_behind_it_wait_on_it(self):
         stop = {"where": "the main checkout", "files": "README.md"}
         state = {"queue": [{"pr": 275, "note": "stopped: ...", "stopped": stop}, {"pr": 289}], "dropped": []}
-        self.assertEqual(merges.shown(state)["queue"], [{"pr": 275, "note": "stopped: ...", "stopped": stop},
-                                                        {"pr": 289, "note": "after #275"}])
+        self.assertEqual(merges.shown(state)["queue"], [
+            {"pr": 275, "note": "stopped: ...", "state": "waiting", "stopped": stop},
+            {"pr": 289, "note": "waiting", "state": "waiting"}])
+
+    def test_a_move_puts_a_review_beside_another_and_keeps_what_merges(self):
+        state = {"queue": [{"pr": 1, "note": "checks running", "began": NOW}, {"pr": 2}, {"pr": 3}], "dropped": []}
+        self.assertIsNone(merges.move(state, 3, 2, False))
+        self.assertEqual([item["pr"] for item in state["queue"]], [1, 3, 2])
+        self.assertIsNone(merges.move(state, 3, 2, True))
+        self.assertEqual([item["pr"] for item in state["queue"]], [1, 2, 3])
+        self.assertEqual(state["queue"][0], {"pr": 1, "note": "checks running", "began": NOW})
+        self.assertEqual(merges.move(state, 9, 1, False), "#9 isn't in the merge queue.")
+        self.assertEqual(merges.move(state, 1, 9, False), "#9 isn't in the merge queue.")
+        self.assertEqual(merges.move(state, 1, 1, False), "#1 can't move beside itself.")
+        self.assertEqual([item["pr"] for item in state["queue"]], [1, 2, 3])
+
+    def test_a_move_ahead_of_what_merges_makes_it_wait_again(self):
+        state = {"queue": [{"pr": 1, "note": "checks running", "began": NOW, "added": NOW - 60, "main": "m1"},
+                           {"pr": 2, "added": NOW - 30}], "dropped": []}
+        merges.move(state, 2, 1, False)
+        self.assertTrue(state["queue"][0]["placed"])
+        self.assertEqual(merges.shown(state)["queue"], [
+            {"pr": 2, "note": "next to merge", "state": "waiting", "since": NOW - 30},
+            {"pr": 1, "note": "waiting", "state": "waiting", "since": NOW - 60}])
+        # What the queue knows of the review's head stays for its next turn.
+        self.assertEqual(state["queue"][1], {"pr": 1, "added": NOW - 60, "main": "m1"})
+
+    def test_a_move_into_a_batch_ends_its_turn_and_one_behind_it_leaves_it(self):
+        def state():
+            return {"queue": [{"pr": 1, "note": "batch with #2: checks running", "began": NOW},
+                              {"pr": 2, "note": "batch with #1: checks running", "began": NOW}, {"pr": 3}, {"pr": 4}],
+                    "batch": {"prs": [1, 2]}, "dropped": []}
+        behind = state()
+        merges.move(behind, 4, 3, False)
+        self.assertEqual([one["state"] for one in merges.shown(behind)["queue"]],
+                         ["merging", "merging", "waiting", "waiting"])
+        into = state()
+        merges.move(into, 3, 2, False)
+        self.assertEqual([(one["pr"], one["state"]) for one in merges.shown(into)["queue"]],
+                         [(1, "waiting"), (3, "waiting"), (2, "waiting"), (4, "waiting")])
 
     def test_a_stop_names_the_main_checkout_or_the_worktree_folder_and_lists_the_files(self):
         with tempfile.TemporaryDirectory() as root:
@@ -213,88 +103,6 @@ class ShownTest(unittest.TestCase):
                              {"where": "the main checkout", "files": "a.md, b.md"})
             self.assertEqual(merges.stop_of(main, Path(root) / "demo-local", {"1", "2", "3", "4", "5"}),
                              {"where": "demo-local", "files": "1, 2, 3 and 2 more"})
-
-
-def git(where, *args):
-    return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True, text=True).stdout.strip()
-
-
-class GitCase(unittest.TestCase):
-    """
-    A main checkout with a file on main, a temporary store, and a fixes ledger of its own. Each review is a commit on
-    an agent branch, in a worktree beside the checkout when the test asks for one.
-    """
-
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
-        (self.root / "gitconfig").write_text("[user]\n\tname = Tester\n\temail = t@example.com\n"
-                                             "[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n")
-        for patcher in (mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
-                                                     "GIT_CONFIG_NOSYSTEM": "1"}),
-                        mock.patch.object(fixes, "STATE", self.root / "fixes")):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.main = self.root / "repo"
-        subprocess.run(["git", "init", "-q", str(self.main)], check=True)
-        self.commit(self.main, {"shared.txt": "one\ntwo\nthree\n"}, "start")
-        self.desk = store.Store(self.root / "desk.sqlite")
-        self.addCleanup(self.desk.close)
-        self.said = []
-        self.now = NOW
-
-    def commit(self, where, files, message):
-        for name, text in files.items():
-            (Path(where) / name).write_text(text)
-            git(where, "add", name)
-        git(where, "commit", "-q", "-m", message)
-        return git(where, "rev-parse", "HEAD")
-
-    def review(self, slug, files, worktree=False, base="main"):
-        """A review of agent/<slug>, one commit off <base> that writes `files`, and the branch's folder."""
-        branch = f"agent/{slug}"
-        if worktree:
-            where = self.root / f"repo-{slug}"
-            git(self.main, "worktree", "add", "-q", "-b", branch, str(where), base)
-        else:
-            where = self.root / f"scratch-{slug}"
-            git(self.main, "worktree", "add", "-q", "-b", branch, str(where), base)
-        self.commit(where, files, f"work on {slug}")
-        if not worktree:
-            git(self.main, "worktree", "remove", str(where))
-        return self.desk.create(REPO, "review", f"Work on {slug}", branch=branch, base=base), where
-
-    def move_main(self, files):
-        """A commit on main, made in the main checkout as a person would."""
-        return self.commit(self.main, files, "main moves")
-
-    def head(self, branch):
-        return git(self.main, "rev-parse", f"refs/heads/{branch}")
-
-    def finish(self, branch, status="passed", head=None, log=None):
-        """Ends the check of the branch's head, queuing one first when none waits, with `log` as its log, and returns
-        the check's number."""
-        head = head or self.head(branch)
-        waiting = [row for row in self.desk.checks(("queued", "running"), REPO, branch) if row["head_sha"] == head]
-        number = waiting[-1]["id"] if waiting else self.desk.check_queue(REPO, branch, head)
-        path = self.root / f"check-{number}.log"
-        if log is not None:
-            path.write_text(log)
-        self.desk.check_started(number, path)
-        self.desk.check_ended(number, status)
-        return number
-
-    def queue(self, *numbers):
-        return {"queue": [{"pr": number, "added": NOW} for number in numbers], "dropped": []}
-
-    def tick(self, state, testing=True, chosen=None):
-        self.at = merges.Tick(self.desk, REPO, self.main, self.now, self.said.append, chosen, testing=testing)
-        merges.tick(self.at, state)
-        return state
-
-    def merged_sha(self, number):
-        return self.desk.item(REPO, number)["mergeCommit"]["oid"]
 
 
 class TickTest(GitCase):
@@ -314,6 +122,7 @@ class TickTest(GitCase):
         self.assertEqual(self.merged_sha(number), main)
         self.assertEqual(self.desk.item(REPO, number)["state"], "MERGED")
         self.assertEqual(self.at.landed, [("main", before, main)])
+        self.assertEqual(state["moved"], {"main": {"sha": main, "at": NOW, "prs": [number]}})
 
     def test_a_tick_killed_after_landing_records_the_merge_it_made_on_the_next(self):
         number, _ = self.review("issue-7", {"new.txt": "new\n"})
@@ -385,12 +194,52 @@ class TickTest(GitCase):
         self.assertTrue((folder / "other.txt").exists())
         self.assertEqual((item["note"], item["main"], item["passed"]), ("merged main; checks starting", main, True))
         self.assertEqual([row["head_sha"] for row in self.desk.checks(("queued",), REPO, "agent/issue-7")], [head])
+        # The queue notes the head it asked a check of, which the Merging list calls a merge check.
+        self.assertEqual(item["checkHead"], head)
 
         self.now += 60
         self.finish("agent/issue-7")
         state = self.tick(state)
         self.assertEqual(state["queue"], [])
         self.assertEqual(git(self.main, "log", "-1", "--format=%P", self.head("main")).split(), [main, head])
+
+    def test_a_review_merged_during_its_re_check_holds_the_queue_when_main_breaks_it(self):
+        number, _ = self.review("issue-7", {"new.txt": "new\n"})
+        self.finish("agent/issue-7")
+        main = self.move_main({"other.txt": "other\n"})
+        recheck = self.desk.check_queue(REPO, "agent/issue-7", self.head("agent/issue-7"), "main", main, recheck=True)
+        self.desk.check_started(recheck, self.root / "recheck.log")
+
+        state = self.tick(self.queue(number))
+        self.assertTrue(state["queue"][0]["passed"])
+        self.finish("agent/issue-7", "failed")
+        [item] = self.tick(state)["queue"]
+        self.assertEqual(item["note"], f"{merge_rules.BROKE}; auto-fix adapting it to main")
+
+    def test_a_waiting_or_running_check_counts_as_passed_only_when_it_is_a_re_check(self):
+        for slug, recheck in (("issue-7", True), ("issue-8", False)):
+            branch = f"agent/{slug}"
+            self.review(slug, {f"{slug}.txt": "new\n"})
+            head = self.head(branch)
+            if recheck:
+                self.finish(branch)
+            number = self.desk.check_queue(REPO, branch, head, "main", self.head("main"), recheck=recheck)
+            # The check waits, then runs, then fails its first attempt, whose retry waits.
+            for step in (lambda: None, lambda: self.desk.check_started(number, self.root / "check.log"),
+                         lambda: self.desk.check_ended(number, "failed", rerun=True)):
+                step()
+                self.assertEqual(merge_rules.had_passed(merges.checks_of(self.desk, REPO, branch, head)), recheck)
+
+    def test_a_review_merged_during_its_first_check_leaves_when_its_checks_fail(self):
+        number, _ = self.review("issue-7", {"new.txt": "new\n"})
+        self.desk.check_queue(REPO, "agent/issue-7", self.head("agent/issue-7"))
+        self.move_main({"other.txt": "other\n"})
+        state = self.tick(self.queue(number))
+        self.assertFalse(state["queue"][0]["passed"])
+        self.finish("agent/issue-7", "failed")
+        state = self.tick(state)
+        self.assertEqual(state["queue"], [])
+        self.assertTrue(state["dropped"][0]["reason"].startswith(merge_rules.FAILED))
 
     def test_a_review_without_a_worktree_takes_main_without_one(self):
         number, _ = self.review("issue-7", {"new.txt": "new\n"})
@@ -422,7 +271,8 @@ class TickTest(GitCase):
         self.assertEqual(self.head("agent/issue-7"), old)
         self.assertEqual((folder / "other.txt").read_text(), "mine\n")
         self.assertEqual(self.merged_sha(second), self.head("main"))
-        self.assertEqual(merges.shown(state)["queue"], [{"pr": first, "note": why}])
+        self.assertEqual(merges.shown(state)["queue"], [{"pr": first, "note": why, "state": "waiting", "since": NOW,
+                                                         "aside": True}])
 
         # Once the file goes, the review takes main on the next tick.
         (folder / "other.txt").unlink()
@@ -430,11 +280,74 @@ class TickTest(GitCase):
         self.assertEqual(state["queue"][0]["note"], "merged main; checks starting")
         self.assertNotIn("aside", state["queue"][0])
 
-    def test_reviews_behind_one_set_aside_show_the_review_they_wait_on(self):
+    def running(self, branch):
+        """Queues and starts a check of the branch's head, and returns its number."""
+        number = self.desk.check_queue(REPO, branch, self.head(branch))
+        self.desk.check_started(number, self.root / f"check-{number}.log")
+        return number
+
+    def order(self, state):
+        return [item["pr"] for item in state["queue"]]
+
+    def test_a_review_whose_checks_run_goes_ahead_of_one_that_needs_the_only_slot(self):
+        first, _ = self.review("issue-7", {"seven.txt": "7\n"})
+        second, _ = self.review("issue-8", {"eight.txt": "8\n"})
+        third, _ = self.review("issue-9", {"nine.txt": "9\n"})
+        self.finish("agent/issue-7")
+        self.move_main({"other.txt": "other\n"})
+        check = self.running("agent/issue-9")
+        head = self.head("agent/issue-9")
+        with mock.patch.object(merges.check_slots, "slot_count", return_value=1):
+            state = self.tick(self.queue(first, second, third))
+            self.assertEqual(self.order(state), [third, first, second])
+            self.assertEqual([(one["pr"], one["state"], one["note"]) for one in merges.shown(state)["queue"]],
+                             [(third, "merging", "checks running"), (first, "waiting", "waiting"),
+                              (second, "waiting", "waiting")])
+            # Its check runs on: the queue merges main into neither review while it does.
+            self.tick(state)
+            self.assertEqual((self.desk.check(check)["status"], self.head("agent/issue-9")), ("running", head))
+            self.assertEqual(self.order(state), [third, first, second])
+            # Once it passes, it goes on as the first, here in a batch with the next passed review.
+            self.desk.check_ended(check, "passed")
+            self.tick(state)
+        self.assertEqual(state["batch"]["prs"], [third, first])
+
+    def test_a_review_that_went_ahead_gives_its_place_back_when_its_checks_fail(self):
+        first, _ = self.review("issue-7", {"seven.txt": "7\n"})
+        second, _ = self.review("issue-8", {"eight.txt": "8\n"})
+        self.finish("agent/issue-7")
+        self.move_main({"other.txt": "other\n"})
+        check = self.running("agent/issue-8")
+        with mock.patch.object(merges.check_slots, "slot_count", return_value=1):
+            state = self.tick(self.queue(first, second))
+            self.assertEqual(self.order(state), [second, first])
+            # A second try keeps its place until it ends too.
+            self.desk.check_ended(check, "failed", rerun=True)
+            self.tick(state)
+            self.assertEqual(self.order(state), [second, first])
+            self.finish("agent/issue-8", "failed")
+            self.tick(state)
+        self.assertEqual(self.order(state), [first, second])
+        self.assertEqual(state["queue"][0]["note"], "merged main; checks starting")
+        self.assertNotIn("ahead", state["queue"][1])
+
+    def test_no_review_goes_ahead_with_a_free_slot_or_past_one_the_person_put_first(self):
+        first, _ = self.review("issue-7", {"seven.txt": "7\n"})
+        second, _ = self.review("issue-8", {"eight.txt": "8\n"})
+        self.move_main({"other.txt": "other\n"})
+        self.running("agent/issue-8")
+        with mock.patch.object(merges.check_slots, "slot_count", return_value=2):
+            self.assertEqual(self.order(self.tick(self.queue(first, second))), [first, second])
+        state = self.queue(second, first)
+        merges.move(state, first, second, False)
+        with mock.patch.object(merges.check_slots, "slot_count", return_value=1):
+            self.assertEqual(self.order(self.tick(state)), [first, second])
+
+    def test_a_review_set_aside_comes_after_the_reviews_that_go_past_it(self):
         state = {"queue": [{"pr": 1, "note": "its worktree has uncommitted changes", "aside": True},
                            {"pr": 2, "note": "checks running"}, {"pr": 3}], "dropped": []}
         self.assertEqual([one["note"] for one in merges.shown(state)["queue"]],
-                         ["its worktree has uncommitted changes", "checks running", "after #2"])
+                         ["checks running", "waiting", "its worktree has uncommitted changes"])
 
     def test_a_conflict_holds_the_queue_for_a_fix_or_leaves_without_one(self):
         number, folder = self.review("issue-7", {"shared.txt": "one\nTWO\nthree\n"}, worktree=True)
@@ -443,16 +356,16 @@ class TickTest(GitCase):
         old = self.head("agent/issue-7")
 
         state = self.tick(self.queue(number))
-        self.assertEqual(state["queue"][0]["note"], f"{merges.CONFLICTS}; auto-fix resolving")
+        self.assertEqual(state["queue"][0]["note"], f"{merge_rules.CONFLICTS}; auto-fix resolving")
         self.assertEqual(self.head("agent/issue-7"), old)
         self.assertEqual(git(folder, "status", "--porcelain"), "")
 
         state = self.tick(self.queue(number), chosen={"auto": False, "maxTries": 2})
         self.assertEqual(state["queue"], [])
-        self.assertEqual(state["dropped"][0]["reason"], merges.CONFLICTS)
+        self.assertEqual(state["dropped"][0]["reason"], merge_rules.CONFLICTS)
         [note] = self.desk.item(REPO, number)["comments"]
         self.assertEqual(note["author"]["login"], "desk")
-        self.assertEqual(note["body"], f"Left the merge queue on {old[:7]}: {merges.CONFLICTS}.{merges.DESK_MARK}")
+        self.assertEqual(note["body"], f"Left the merge queue on {old[:7]}: {merge_rules.CONFLICTS}.{merges.DESK_MARK}")
 
     def test_a_conflict_beside_a_folder_both_sides_changed_holds_the_queue_for_a_fix(self):
         # git 2.56's `merge-tree --write-tree --quiet` exits 0 on this pair, though the full merge conflicts in
@@ -465,7 +378,7 @@ class TickTest(GitCase):
         self.move_main({"shared.txt": "one\n2\nthree\n", "t/x.txt": "x from main\n"})
 
         state = self.tick(self.queue(number))
-        self.assertEqual(state["queue"][0]["note"], f"{merges.CONFLICTS}; auto-fix resolving")
+        self.assertEqual(state["queue"][0]["note"], f"{merge_rules.CONFLICTS}; auto-fix resolving")
         self.assertEqual(git(folder, "status", "--porcelain"), "")
 
     def test_a_worktree_merge_that_conflicts_where_merge_tree_finds_none_names_the_files(self):
@@ -549,99 +462,6 @@ class TickTest(GitCase):
         self.assertEqual(self.merged_sha(number), self.head("local-desk"))
 
 
-# A check's log as cargo-nextest prints two failed tests, each with libtest's own line about it.
-NEXTEST_LOG = """== Test: just test
-        PASS [   0.002s] ( 1/9) gpu slots::a_handle_no_slot_ever_had_fails
-        FAIL [   3.054s] ( 2/9) gameplay::reload a_session_reads_changed_data_again_and_keeps_the_last_good_data
-    test a_session_reads_changed_data_again_and_keeps_the_last_good_data ... FAILED
-        FAIL [   3.161s] ( 3/9) gameplay::reload a_watching_session_reloads_by_itself
-    test a_watching_session_reloads_by_itself ... FAILED
-     Summary [  10.935s] 3/9 tests run: 1 passed, 2 failed
-        FAIL [   3.054s] ( 2/9) gameplay::reload a_session_reads_changed_data_again_and_keeps_the_last_good_data
-        FAIL [   3.161s] ( 3/9) gameplay::reload a_watching_session_reloads_by_itself
-error: test run failed
-"""
-NAMED = "gameplay::reload a_session_reads_changed_data_again… and 1 more"
-
-
-class ConflictFixTest(GitCase):
-    """A queued review whose check passed, then a main that conflicts with it, and a fix that resolves the conflict."""
-
-    def setUp(self):
-        super().setUp()
-        self.number, self.folder = self.review("issue-7", {"shared.txt": "one\nTWO\nthree\n"}, worktree=True)
-        self.finish("agent/issue-7")
-        self.conflicting = self.head("agent/issue-7")
-        self.move_main({"shared.txt": "one\n2\nthree\n"})
-        self.state = self.tick(self.queue(self.number))
-        self.assertEqual(self.state["queue"][0]["note"], f"{merges.CONFLICTS}; auto-fix resolving")
-        fixes.note(fixes.ledger_path(REPO), self.now, self.number, self.conflicting, self.head("main"))
-
-    def resolve(self):
-        """The fix's agent merges main, keeps the branch's side, and commits; returns the new head."""
-        subprocess.run(["git", "-C", str(self.folder), "merge", "-q", "main"], capture_output=True)
-        git(self.folder, "checkout", "-q", "--ours", "shared.txt")
-        git(self.folder, "add", "shared.txt")
-        git(self.folder, "commit", "-q", "--no-edit")
-        self.now += 60
-        return self.head("agent/issue-7")
-
-    def test_a_fix_whose_head_passes_lands(self):
-        fixed = self.resolve()
-        self.finish("agent/issue-7")
-        main = self.head("main")
-        self.assertEqual(self.tick(self.state)["queue"], [])
-        self.assertEqual(git(self.main, "log", "-1", "--format=%P", self.head("main")).split(), [main, fixed])
-
-    def test_a_fix_whose_head_fails_holds_the_queue_for_a_second_fix_that_repairs_it(self):
-        fixed = self.resolve()
-        self.finish("agent/issue-7", "failed", log=NEXTEST_LOG)
-        state = self.tick(self.state)
-        [item] = state["queue"]
-        self.assertEqual(item["note"], f"{merges.BROKE}; auto-fix adapting it to main")
-        self.assertEqual((item["brokenHead"], item["passed"]), (fixed, True))
-        self.assertEqual(merges.cause(state, self.number), "conflict")
-        self.assertEqual(state["dropped"], [])
-        # lib/fixes.py starts the fix of what main broke on the conflict fix's head.
-        prs = [{"number": self.number, "headRefName": "agent/issue-7", "headRefOid": fixed, "baseRefName": "main",
-                "mergeable": "MERGEABLE", "isDraft": False}]
-        plan = fixes.plan(prs, set(), fixes.read_ledger(fixes.ledger_path(REPO), self.now),
-                          {"main": self.head("main")}, fixes.DEFAULTS, queue=[self.number],
-                          broken={self.number: item["brokenHead"]})
-        self.assertEqual([verdict for _, verdict in plan], ["start"])
-
-        self.commit(self.folder, {"seven.txt": "adapted\n"}, "adapt to main")
-        repaired = self.head("agent/issue-7")
-        self.finish("agent/issue-7")
-        main = self.head("main")
-        self.assertEqual(self.tick(state)["queue"], [])
-        self.assertEqual(git(self.main, "log", "-1", "--format=%P", self.head("main")).split(), [main, repaired])
-
-    def test_a_fix_whose_head_fails_leaves_once_the_tries_run_out_naming_the_tests(self):
-        fixed = self.resolve()
-        check_id = self.finish("agent/issue-7", "failed", log=NEXTEST_LOG)
-        state = self.tick(self.state)
-        self.assertEqual(state["queue"][0]["brokenHead"], fixed)
-        # The fix of what main broke tried this head against this main and committed nothing.
-        fixes.note(fixes.ledger_path(REPO), self.now, self.number, fixed, self.head("main"))
-        self.now += 60
-        state = self.tick(state)
-        self.assertEqual(state["queue"], [])
-        why = f"{merges.BROKE}; auto-fix couldn't make them pass: {NAMED} (check {check_id})"
-        self.assertEqual(state["dropped"][0]["reason"], why)
-        self.assertEqual(self.desk.item(REPO, self.number)["comments"][-1]["body"],
-                         f"Left the merge queue on {fixed[:7]}: {why}.{merges.DESK_MARK}")
-
-    def test_a_fix_whose_head_fails_after_failing_checks_leaves_naming_the_tests(self):
-        # The conflicting head's checks had failed, so the fix's failure isn't main's doing.
-        self.state["queue"][0]["passed"] = False
-        self.resolve()
-        check_id = self.finish("agent/issue-7", "failed", log=NEXTEST_LOG)
-        state = self.tick(self.state)
-        self.assertEqual(state["queue"], [])
-        self.assertEqual(state["dropped"][0]["reason"], f"checks failed: {NAMED} (check {check_id})")
-
-
 class BatchTest(GitCase):
     def two_behind_main(self):
         """Two reviews whose checks passed, then a main that moved past both."""
@@ -670,6 +490,7 @@ class BatchTest(GitCase):
         self.assertEqual(state["queue"], [])
         self.assertEqual(self.head("main"), batch["sha"])
         self.assertEqual([self.merged_sha(first), self.merged_sha(second)], batch["merges"])
+        self.assertEqual(state["moved"]["main"]["prs"], [first, second])
         self.assertTrue((self.main / "seven.txt").exists() and (self.main / "eight.txt").exists())
         self.assertEqual(git(self.main, "branch", "--list", "merge-queue/*"), "")
 
@@ -716,6 +537,45 @@ class BatchTest(GitCase):
         # The first review's new head takes main and waits for its own check.
         self.assertNotIn("batch", state)
         self.assertEqual(git(self.main, "rev-parse", "agent/issue-7^1"), late)
+
+    def test_a_member_closed_during_its_test_leaves_the_queue_and_never_lands(self):
+        first, second, main = self.two_behind_main()
+        state = self.tick(self.queue(first, second))
+        tested = state["batch"]
+        self.finish(tested["branch"], head=tested["sha"])
+        # The close leaves the branch, as it does when the branch's worktree has uncommitted changes.
+        self.desk.set_state(REPO, first, "closed")
+        self.now += 60
+        state = self.tick(state)
+        self.assertIn(f"#{first}, #{second}: the batch starts again, since #{first} closed.", self.said)
+        self.assertEqual([(one["pr"], one["reason"]) for one in state["dropped"]], [(first, "closed")])
+        self.assertEqual(self.desk.item(REPO, first)["state"], "CLOSED")
+        self.assertEqual(self.head("main"), main)
+        self.assertEqual(git(self.main, "branch", "--list", "merge-queue/*"), "")
+        # The other review goes on alone, and lands without the closed one's file.
+        self.assertEqual([item["pr"] for item in state["queue"]], [second])
+        self.finish("agent/issue-8")
+        state = self.tick(state)
+        self.assertEqual((state["queue"], self.desk.item(REPO, second)["state"]), ([], "MERGED"))
+        self.assertTrue((self.main / "eight.txt").exists())
+        self.assertFalse((self.main / "seven.txt").exists())
+
+    def test_a_close_while_the_batch_is_checked_ends_its_check(self):
+        first, second, main = self.two_behind_main()
+        state = self.tick(self.queue(first, second))
+        tested = state["batch"]
+        self.desk.set_state(REPO, second, "closed")
+        self.now += 60
+        state = self.tick(state)
+        self.assertIn(f"#{first}, #{second}: the batch starts again, since #{second} closed.", self.said)
+        self.assertEqual(self.desk.checks(("queued", "running"), REPO, tested["branch"]), [])
+        self.assertEqual(self.head("main"), main)
+        # The closed review leaves once the one ahead of it landed.
+        self.finish("agent/issue-7")
+        state = self.tick(state)
+        self.assertEqual([(one["pr"], one["reason"]) for one in state["dropped"]], [(second, "closed")])
+        self.assertEqual((state["queue"], self.desk.item(REPO, second)["state"]), ([], "CLOSED"))
+        self.assertFalse((self.main / "eight.txt").exists())
 
     def test_a_batch_onto_a_dirty_main_checkout_waits(self):
         first, second, _ = self.two_behind_main()
@@ -787,6 +647,22 @@ class CommandTest(GitCase):
         with mock.patch.object(merges, "STATE", self.root / "merges"):
             self.assertEqual([item["pr"] for item in merges.load(merges.state_path(REPO), NOW)["queue"]], [7])
 
+    def test_move_reorders_the_queue_outside_a_run_and_says_when_it_cannot(self):
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            merges.save(merges.state_path(REPO), self.queue(4, 5, 6))
+        self.assertEqual(self.command("move", "6", "--before", "4")[0], 0)
+        self.assertEqual(self.command("move", "4", "--after", "5")[0], 0)
+        after = self.queue_file()
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            self.assertEqual([item["pr"] for item in merges.load(merges.state_path(REPO), NOW)["queue"]], [6, 5, 4])
+        status, said = self.command("move", "9", "--before", "4")
+        self.assertEqual((status, said), (1, "#9 isn't in the merge queue.\n"))
+        status, said = self.command("move", "4", "--before", "6", run="12")
+        self.assertEqual(status, 1)
+        self.assertIn("An agent run can't reorder a merge", said)
+        self.assertEqual(self.command("move", "4", "6")[0], 2)
+        self.assertEqual(self.queue_file(), after)
+
     def test_remove_status_and_tick_work_inside_a_run_as_outside_one(self):
         for run in ("", "12"):
             with self.subTest(run=run):
@@ -798,6 +674,202 @@ class CommandTest(GitCase):
                 self.assertEqual(self.command("remove", "4", run=run)[0], 0)
                 with mock.patch.object(merges, "STATE", self.root / "merges"):
                     self.assertEqual([item["pr"] for item in merges.load(merges.state_path(REPO), NOW)["queue"]], [5])
+
+
+class MainCase(GitCase):
+    """Runs merges.main, its tick included, against the temporary repositories and store."""
+
+    def run_main(self, mode, *numbers, start=None):
+        """
+        The queue as merges.main in `mode` saved it, with pushes left out, and what it printed. With `start`, a landing
+        runs and starts the sync with it; without, a landing does nothing.
+        """
+        opened, real = [], store.Store
+
+        def desk(*_, **__):
+            opened.append(real(self.root / "desk.sqlite"))
+            return opened[-1]
+
+        with mock.patch.object(merges, "STATE", self.root / "merges"), \
+                mock.patch.dict(os.environ, {"GH_REPO": REPO}), \
+                mock.patch.object(merges.store, "Store", side_effect=desk), \
+                mock.patch.object(merges.pushes, "run_tick"), \
+                mock.patch.object(merges.pushes, "shown", return_value={"ahead": 0, "push": {"state": "ok"}}), \
+                mock.patch.object(merges.landing, *(("start_sync", start) if start else ("after_landing",))), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=io.StringIO):
+            merges.main(["merges.py", mode, str(self.main), *map(str, numbers), "--json"])
+            for one in opened:
+                one.close()
+            return merges.load(merges.state_path(REPO), NOW), out.getvalue()
+
+
+class EmptiedQueueTest(MainCase):
+    """A batch whose reviews all leave the queue while its check waits or runs."""
+
+    def setUp(self):
+        super().setUp()
+        (self.main / ".agent-desk.json").write_text('{"test": "just test"}')
+        (self.main / ".git" / "info" / "exclude").write_text(".agent-desk.json\n")
+        self.numbers = []
+        for slug in ("issue-7", "issue-8"):
+            self.numbers.append(self.review(slug, {f"{slug}.txt": "new\n"})[0])
+            self.finish(f"agent/{slug}")
+        self.move_main({"other.txt": "other\n"})
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            merges.save(merges.state_path(REPO), self.queue(*self.numbers))
+        self.batch = self.run_main("tick")[0]["batch"]
+        self.assertEqual(self.batch["prs"], self.numbers)
+
+    def empty_and_tick(self):
+        """Takes both reviews out, ticks, and returns the saved queue and the units the tick stopped."""
+        state, _ = self.run_main("remove", *self.numbers)
+        self.assertEqual((state["queue"], state["batch"]), ([], self.batch))
+        stopped, real = [], subprocess.run
+
+        def run(args, **kwargs):
+            if args[0] != "systemctl":
+                return real(args, **kwargs)
+            stopped.append(args[-1])
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with mock.patch.object(merges.subprocess, "run", side_effect=run):
+            state, _ = self.run_main("tick")
+        return state, stopped
+
+    def assert_ended(self, state):
+        self.assertEqual(state["queue"], [])
+        self.assertNotIn("batch", state)
+        self.assertEqual(self.desk.checks(merge_rules.PENDING, REPO, self.batch["branch"]), [])
+        self.assertEqual(git(self.main, "branch", "--list", "merge-queue/*"), "")
+
+    def test_the_next_tick_ends_the_running_check_stops_its_unit_and_deletes_the_branch(self):
+        self.desk.check_started(self.batch["check"], self.root / "check.log")
+        main = self.head("main")
+        state, stopped = self.empty_and_tick()
+        self.assert_ended(state)
+        self.assertEqual(stopped, [merges.checks.unit_name(REPO, self.batch["check"])])
+        self.assertEqual(self.head("main"), main)
+
+    def test_a_tick_while_a_failed_sync_holds_the_queue_ends_the_waiting_check_too(self):
+        merges.landing.note_sync(self.main, {"state": "failed", "command": "just atlas", "at": NOW, "code": 2,
+                                             "log": "journalctl --user -u agent-desk-merges.service"})
+        state, _ = self.empty_and_tick()
+        self.assert_ended(state)
+
+
+class SyncHoldTest(MainCase):
+    """A project whose sync runs in the main checkout after a landing, which holds the queue while it runs or failed."""
+
+    def setUp(self):
+        super().setUp()
+        (self.main / ".agent-desk.json").write_text('{"test": "just test", "sync": {"run": "true"}}')
+        (self.main / ".git" / "info" / "exclude").write_text(".agent-desk.json\n")
+
+    def ready(self, slug):
+        number, _ = self.review(slug, {f"{slug}.txt": "new\n"})
+        self.finish(f"agent/{slug}")
+        return number
+
+    def main_tick(self, start=None):
+        """The queue as merges.main's tick leaves it, and what the tick printed."""
+        return self.run_main("tick", start=start)
+
+    def test_a_tick_during_a_running_sync_lands_nothing_and_says_the_queue_waits(self):
+        number = self.ready("issue-7")
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            merges.save(merges.state_path(REPO), self.queue(number))
+        before = self.head("main")
+        claim = merges.landing.claim_sync(self.main)
+        try:
+            merges.landing.note_sync(self.main, {"state": "running", "command": "just atlas", "at": NOW})
+            state, out = self.main_tick()
+        finally:
+            claim.close()
+        self.assertEqual(self.head("main"), before)
+        self.assertEqual([item["pr"] for item in state["queue"]], [number])
+        view = merges.json.loads(out)
+        self.assertEqual(view["sync"]["state"], "running")
+        self.assertIn("`just atlas` runs in the main checkout", view["sync"]["text"])
+        self.assertEqual(view["queue"][0]["note"], "waiting for main checkout sync")
+
+    def test_a_tick_after_a_failed_sync_lands_nothing_until_the_hold_ends(self):
+        number = self.ready("issue-7")
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            merges.save(merges.state_path(REPO), self.queue(number))
+        before = self.head("main")
+        merges.landing.note_sync(self.main, {"state": "failed", "command": "just atlas", "at": NOW, "code": 2,
+                                             "log": "journalctl --user -u agent-desk-merges.service"})
+        state, out = self.main_tick()
+        self.assertEqual(self.head("main"), before)
+        view = merges.json.loads(out)
+        self.assertEqual(view["queue"][0]["note"], "held: the sync failed")
+        self.assertIn("the sync `just atlas` failed with exit code 2", view["sync"]["text"])
+        self.assertIn("Its output: journalctl --user -u agent-desk-merges.service.", view["sync"]["text"])
+        merges.landing.note_sync(self.main, None)
+        state, out = self.main_tick()
+        self.assertEqual(state["queue"], [])
+        self.assertNotEqual(self.head("main"), before)
+        self.assertNotIn("sync", merges.json.loads(out))
+
+    def test_a_tick_starts_the_sync_in_its_unit_and_the_next_lands_nothing_until_the_unit_ends(self):
+        first, second = self.ready("issue-7"), self.ready("issue-8")
+        with mock.patch.object(merges, "STATE", self.root / "merges"):
+            merges.save(merges.state_path(REPO), self.queue(first, second))
+        started, real = [], merges.landing.start_sync
+
+        def systemd_run(args, **_):
+            started.append(args)
+            # The tick still holds the sync's lock when it starts the unit.
+            hold = merges.landing.sync_hold(self.main)
+            self.assertEqual((hold["state"], hold["command"]), ("running", "true"))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        start = lambda *args: real(*args, run=systemd_run)
+        with mock.patch.object(merges, "BATCH", 1):
+            state, _ = self.main_tick(start)
+            self.assertEqual([item["pr"] for item in state["queue"]], [second])
+            self.assertEqual([args[args.index("--unit") + 1] for args in started], [merges.landing.sync_unit(REPO)])
+            # The tick let go, and the unit hasn't taken the lock yet: the next tick lands nothing.
+            moved = self.head("main")
+            state, out = self.main_tick(start)
+            self.assertEqual(self.head("main"), moved)
+            self.assertEqual([item["pr"] for item in state["queue"]], [second])
+            self.assertEqual(merges.json.loads(out)["queue"][0]["note"], "waiting for main checkout sync")
+            # Nor while the unit holds the lock and runs the sync.
+            claim = merges.landing.claim_sync(self.main)
+            try:
+                state, out = self.main_tick(start)
+            finally:
+                claim.close()
+            self.assertEqual(self.head("main"), moved)
+            self.assertEqual(merges.json.loads(out)["sync"]["state"], "running")
+            self.assertEqual(merges.landing.run_unit_sync(self.main, merges.lock_path(self.main), lambda _: None), 0)
+            self.assertIsNone(merges.landing.sync_hold(self.main))
+            # Once the unit ends, the queue moves on: the next review takes the new main for its check.
+            state, _ = self.main_tick(start)
+        self.assertEqual(state["queue"][0]["note"], "merged main; checks starting")
+        self.assertEqual(len(started), 1)
+
+    def test_a_tick_takes_the_sync_lock_before_main_moves_and_ends_after_the_first_landing(self):
+        first, second = self.ready("issue-7"), self.ready("issue-8")
+        held = []
+        land = merges.land
+
+        def landing_while_held(*args):
+            held.append(merges.landing.sync_hold(self.main))
+            return land(*args)
+
+        with mock.patch.object(merges, "land", side_effect=landing_while_held), \
+                mock.patch.object(merges, "BATCH", 1):
+            state = self.tick(self.queue(first, second))
+        try:
+            self.assertEqual(held, [{"state": "running"}])
+            self.assertEqual([item["pr"] for item in state["queue"]], [second])
+            self.assertEqual(self.desk.checks(("queued",), REPO, "agent/issue-8"), [])
+        finally:
+            self.at.release_sync()
+        self.assertIsNone(merges.landing.sync_hold(self.main))
 
 
 if __name__ == "__main__":

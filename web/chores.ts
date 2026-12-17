@@ -6,6 +6,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 import type { Board } from '../inbox/types'
+import { logFailed, logFallback, messageOf, readCleanly } from './log.ts'
 import { itemLink } from './review.ts'
 import { childEnv, DESK, host, STATE } from './state.ts'
 import type { Desk, Loop } from './state.ts'
@@ -15,15 +16,14 @@ import type { ChoreRun } from './store.ts'
 // How many of a chore's newest runs its stats count.
 const STAT_RUNS = 10
 
-// When to read the board again after starting a chore, in milliseconds after the start: GitHub lists a new run a few
-// seconds on, or later when it's busy.
+// When to read the board again after starting a chore, in milliseconds after the start.
 const CHORE_CHECKS = [5_000, 15_000, 40_000]
 
-// How long a chore the page started shows as starting while GitHub doesn't list its run.
+// How long a chore the page started shows as starting while the board doesn't list it running.
 const STARTING_MS = 180_000
 
 /**
- * The board with each chore the page started shown as starting, until GitHub lists its run or STARTING_MS passes;
+ * The board with each chore the page started shown as starting, until the board lists it running or STARTING_MS passes;
  * drops the chores it lists running or that expired from `starting`.
  */
 export function withStarting(board: Board, starting: Map<string, number>, now: number): Board {
@@ -93,7 +93,7 @@ export async function stopChore(loop: Loop, desk: Desk, name: string): Promise<v
 
 /**
  * Starts a chore `times` times, one run after another, or `forever` until stopped. It shows the chore starting at
- * once, then reads the board until GitHub lists its run.
+ * once, then reads the board until it lists the chore running.
  */
 export async function runChore(loop: Loop, desk: Desk, name: string, times: string): Promise<void> {
   desk.starting.set(name, Date.now())
@@ -210,7 +210,7 @@ export function editConfig(text: string, skill: string, change: ScheduleChange):
   }
   if (change.every !== undefined && !(Number.isInteger(change.every) && change.every >= 1
     && change.every <= MAX_DAYS)) {
-    throw new Error(`a chore runs every 1 to ${MAX_DAYS} days`)
+    throw new Error(`a chore must run every 1 to ${MAX_DAYS} days`)
   }
   const chores = spotsOf(text).members?.find(one => one.key === 'chores')?.value
   const everyMember = chores?.members?.find(one => one.key === 'every')
@@ -357,8 +357,7 @@ export function scheduleText(main: string, branch: string): { title: string; bod
     body: [`Changes the chores' schedule in \`${CONFIG_FILE}\`, from the agent-desk web page or`
       + ' `agent-desk chores rename`:', '', ...lines.length > 0 ? lines : ['- No change from main.'], '',
       'The new schedule takes effect once this PR merges and the sync updates the main checkout.',
-      ...renames.length > 0 ? ['', '`agent-desk chores rename` moved each renamed chore\'s runs to its new name'
-        + ' already.'] : [], '', '<sub>Posted by agent-desk</sub>', '<!-- agent-desk -->'].join('\n'),
+      ...renames.length > 0 ? ['', '`agent-desk chores rename` already moved the renamed chores\' runs to their new names.'] : [], '', '<sub>Posted by agent-desk</sub>', '<!-- agent-desk -->'].join('\n'),
   }
 }
 
@@ -372,12 +371,27 @@ export function pendingOf(desk: Desk): Record<string, ScheduleChange & { pr: num
     return {}
   }
   try {
-    const main = readFileSync(join(desk.main, CONFIG_FILE), 'utf8')
-    const branch = readFileSync(join(scheduleWorktree(desk.main), CONFIG_FILE), 'utf8')
+    const main = scheduleConfig(desk, join(desk.main, CONFIG_FILE))
+    const branch = scheduleConfig(desk, join(scheduleWorktree(desk.main), CONFIG_FILE))
     return Object.fromEntries([...scheduleDiff(main, branch)].map(([skill, change]) => [skill, { ...change, pr }]))
   } catch {
     return {}
   }
+}
+
+/**
+ * A project's config file's text, for the schedule to read; logs that it isn't JSON when it isn't, since the schedule
+ * then reads it as naming no chores. Throws when the file can't be read, such as once the schedule worktree is gone.
+ */
+function scheduleConfig(desk: Pick<Desk, 'repo'>, path: string): string {
+  const text = readFileSync(path, 'utf8')
+  try {
+    JSON.parse(text)
+    readCleanly(path)
+  } catch (error) {
+    logFallback(path, `couldn't read the chore schedule of ${desk.repo} in ${path}: ${messageOf(error)}`)
+  }
+  return text
 }
 
 /** The schedule branch's worktree beside a main checkout, as `agent-desk worktree` names it. */
@@ -388,12 +402,20 @@ export function scheduleWorktree(main: string): string {
 /** How a git or gh step ended: whether it ran clean, and what it printed. */
 export type StepResult = { ok: boolean; out: string; err: string }
 
-/** Runs the schedule's git and agent-desk steps; the tests swap `run` for a fake store and worktree command. */
+/**
+ * Runs the schedule's git and agent-desk steps, logging a failed one to the journal; the tests swap `run` for a fake
+ * store and worktree command.
+ */
 export const steps = {
   run: (argv: string[], cwd: string): Promise<StepResult> => new Promise(resolve => {
+    const started = Date.now()
     execFile(argv[0] ?? '', argv.slice(1), { cwd, env: { ...childEnv(), GIT_TERMINAL_PROMPT: '0' }, timeout: STEP_MS,
-      maxBuffer: 16 * 1_048_576 }, (error, out, err) => resolve({ ok: !error, out: String(out),
-      err: String(err) || (error ? error.message : '') }))
+      maxBuffer: 16 * 1_048_576 }, (error, out, err) => {
+      if (error) {
+        logFailed(argv, cwd, started, error, err)
+      }
+      resolve({ ok: !error, out: String(out), err: String(err) || (error ? error.message : '') })
+    })
   }),
 }
 
@@ -431,7 +453,7 @@ export function changeSchedule(desk: ScheduleDesk, skill: string, change: Schedu
   return scheduled(desk, text => {
     const edited = editConfig(text, skill, change)
     if (edited === text) {
-      throw new Error(`${skill} already runs that way`)
+      throw new Error(`${skill} already has that schedule`)
     }
     return { edited, words: inWords(skill, scheduleDiff(text, edited).get(skill) ?? change) }
   })
@@ -525,15 +547,15 @@ export function scheduleRequest(sent: Record<string, unknown>): ScheduleChange |
   const change: ScheduleChange = {}
   if (sent.every !== undefined) {
     if (!Number.isInteger(sent.every) || Number(sent.every) < 1 || Number(sent.every) > MAX_DAYS) {
-      return `a chore runs every 1 to ${MAX_DAYS} days`
+      return `a chore must run every 1 to ${MAX_DAYS} days`
     }
     change.every = Number(sent.every)
   }
   if (sent.paused !== undefined) {
     if (typeof sent.paused !== 'boolean') {
-      return 'paused is true or false'
+      return 'paused must be true or false'
     }
     change.paused = sent.paused
   }
-  return Object.keys(change).length === 0 ? 'no change named' : change
+  return Object.keys(change).length === 0 ? "the request doesn't name a change" : change
 }

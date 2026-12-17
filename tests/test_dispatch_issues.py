@@ -174,6 +174,41 @@ class IssueGateTest(DispatchCase):
         self.assertEqual(self.systemd.commands(), [["fix", "41"], ["work-pr", "40"], ["work-issue", str(number)]])
         self.assertEqual([self.status(run) for run in (fix, follow_up, fresh)], ["running"] * 3)
 
+    def test_a_follow_up_on_an_issue_joins_the_top_of_the_start_order_and_moves_like_a_queued_issue(self):
+        self.configure({"slots": {"agent": 1}})
+        busy = self.request("agent", "99")
+        queued = self.issue()
+        fresh = self.labelled(queued)
+        answered = self.issue("needs-design")
+        follow_up = self.request("agent", str(answered), env={"EVENT": "issue_comment"})
+        self.dispatcher.tick()
+        self.assertEqual([one["number"] for one in self.store.order(REPO)], [answered, queued])
+        # Moved below the queued issue, the follow-up waits for the next slot after it.
+        self.store.move(REPO, answered, "bottom")
+        self.end(busy)
+        self.dispatcher.tick()
+        self.assertEqual([self.status(run) for run in (fresh, follow_up)], ["running", "requested"])
+        self.end(fresh)
+        self.dispatcher.tick()
+        self.assertEqual(self.status(follow_up), "running")
+        self.assertNotIn(answered, [one["number"] for one in self.store.order(REPO)])
+
+    def test_a_discussion_joins_the_end_and_once_moved_up_starts_ahead_of_a_labelled_issue(self):
+        self.configure({"slots": {"agent": 1}})
+        busy = self.request("agent", "99")
+        queued = self.issue()
+        fresh = self.labelled(queued)
+        idea = self.issue("open", labels=["idea"])
+        discussion = self.request("agent", f"idea-{idea}")
+        self.dispatcher.tick()
+        self.assertEqual([one["number"] for one in self.store.order(REPO)], [queued, idea])
+        self.store.move(REPO, idea, "top")
+        self.end(busy)
+        self.dispatcher.tick()
+        self.assertEqual([self.status(run) for run in (discussion, fresh)], ["running", "requested"])
+        self.assertEqual(self.systemd.commands()[1:], [["discuss-idea", str(idea)]])
+        self.assertEqual([one["number"] for one in self.store.order(REPO)], [queued])
+
     def test_a_move_alone_reorders_the_waiting_requests_for_the_next_free_slot(self):
         self.configure({"slots": {"agent": 1}})
         busy = self.request("agent", "99")

@@ -4,7 +4,14 @@ branch's move, its trial merge, and each check from queued to ended. `Store` in 
 `ChecksMixin`, whose methods use the store's `db`, `write`, `_event`, `_now`, `_project`, and `review_number`.
 """
 
-from store_schema import CHECK_ENDINGS, CHECK_FAILURES, UNCHECKED, WAIT_GATES, StoreError
+from store_schema import CHECK_ENDINGS, CHECK_FAILURES, UNCHECKED, WAIT_GATES, StoreError, epoch_of
+
+
+def check_fields(row):
+    """A row of `checks` with the names `--json checks` prints."""
+    return {"name": row["name"], "status": row["status"], "attempt": row["attempt"], "log": row["log_path"],
+            "startedAt": row["started_at"], "endedAt": row["ended_at"], "base": row.get("base"),
+            "baseSha": row.get("base_sha"), "recheck": bool(row.get("recheck"))}
 
 
 class ChecksMixin:
@@ -50,7 +57,7 @@ class ChecksMixin:
 
     def newest_checks(self, project, branch, head):
         """
-        The checks of `head` on `branch`, as `--json checks` prints them: the newest attempt, or none while no check of
+        The checks of `head` on `branch`, each as check_fields gives it: the newest attempt, or none while no check of
         the head was queued or each one was superseded or cancelled. A first attempt that failed queued a second, and
         the failure stands until the second ends, so the review shows failing while its retry waits or runs, and
         passes once the retry passes. The head's last result stands the same way while a re-check of a newer base
@@ -69,20 +76,46 @@ class ChecksMixin:
         if row["status"] in ("queued", "running") and len(rows) > 1 and (
                 rows[1]["status"] in CHECK_FAILURES or (row.get("recheck") and rows[1]["status"] == "passed")):
             row = dict(rows[1])
-        return [{"name": row["name"], "status": row["status"], "attempt": row["attempt"], "log": row["log_path"],
-                 "startedAt": row["started_at"], "endedAt": row["ended_at"], "base": row.get("base"),
-                 "baseSha": row.get("base_sha"), "recheck": bool(row.get("recheck"))}]
+        return [check_fields(row)]
+
+    def ended_checks(self, project, branch, head):
+        """
+        The checks of `head` on `branch` that ended with a result, as rows of `checks`, newest first: each attempt, and
+        none that waits, runs, or was superseded or cancelled.
+        """
+        marks = ", ".join("?" * len(UNCHECKED))
+        rows = self.db.execute(f"SELECT * FROM checks WHERE project = ? AND branch = ? AND head_sha = ?"
+                               f" AND status NOT IN ('queued', 'running', {marks}) ORDER BY id DESC",
+                               (project, branch, head, *UNCHECKED)).fetchall()
+        return [dict(row) for row in rows]
+
+    def failed_check(self, project, branch, head):
+        """
+        The newest check of `head` on `branch` as a row of `checks` when it failed, timed out, or was lost, retry
+        included, and None otherwise, as while a second attempt waits or runs.
+        """
+        marks = ", ".join("?" * len(UNCHECKED))
+        row = self.db.execute(f"SELECT * FROM checks WHERE project = ? AND branch = ? AND head_sha = ?"
+                              f" AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1",
+                              (project, branch, head, *UNCHECKED)).fetchone()
+        return dict(row) if row and row["status"] in CHECK_FAILURES else None
 
     def base_broke(self, project, branch, head):
         """
         Whether the newest check of `head` on `branch` is a re-check that failed, retry included: the head passed its
         check against an older base and fails merged with a newer one, which a fix can adapt it to.
         """
-        marks = ", ".join("?" * len(UNCHECKED))
-        row = self.db.execute(f"SELECT recheck, status FROM checks WHERE project = ? AND branch = ? AND head_sha = ?"
-                              f" AND status NOT IN ({marks}) ORDER BY id DESC LIMIT 1",
-                              (project, branch, head, *UNCHECKED)).fetchone()
-        return bool(row) and bool(row["recheck"]) and row["status"] in CHECK_FAILURES
+        row = self.failed_check(project, branch, head)
+        return bool(row) and bool(row["recheck"])
+
+    def own_broke(self, project, branch, head):
+        """
+        Whether the newest check of `head` on `branch` failed or timed out in its tests, retry included, and wasn't a
+        re-check: the head's own change fails, which a fix can mend. A check that couldn't merge the base, or whose
+        unit was lost, says nothing about the change.
+        """
+        row = self.failed_check(project, branch, head)
+        return bool(row) and not row["recheck"] and row["status"] in ("failed", "timed-out") and row["name"] != "merge"
 
     def check(self, check):
         row = self.db.execute("SELECT * FROM checks WHERE id = ?", (check,)).fetchone()
@@ -103,6 +136,23 @@ class ChecksMixin:
         rows = self.db.execute("SELECT * FROM checks WHERE project = ? AND branch = ? AND head_sha = ? ORDER BY id",
                                (project, branch, head)).fetchall()
         return [dict(row) for row in rows]
+
+    def passed_seconds(self, project, limit):
+        """How long each of the project's newest `limit` passed checks ran, in seconds, newest first."""
+        rows = self.db.execute("SELECT started_at, ended_at FROM checks WHERE project = ? AND status = 'passed'"
+                               " AND started_at IS NOT NULL AND ended_at IS NOT NULL ORDER BY id DESC LIMIT ?",
+                               (project, limit)).fetchall()
+        return [epoch_of(row["ended_at"]) - epoch_of(row["started_at"]) for row in rows]
+
+    def checks_asked(self, checks):
+        """When each of `checks` was queued, by check id, as the store writes a time, from its `check-queued` event."""
+        if not checks:
+            return {}
+        marks = ", ".join("?" * len(checks))
+        rows = self.db.execute("SELECT json_extract(payload, '$.check') AS id, at FROM events"
+                               f" WHERE type = 'check-queued' AND json_extract(payload, '$.check') IN ({marks})",
+                               tuple(checks)).fetchall()
+        return {row["id"]: row["at"] for row in rows}
 
     def checked(self, project, branch, head):
         """Whether a check of `head` on `branch` was ever queued."""
@@ -152,12 +202,14 @@ class ChecksMixin:
                             mergeable=mergeable)
         return True
 
-    def _check_queue(self, project, branch, head, attempt, base=None, base_sha=None, recheck=False):
+    def _check_queue(self, project, branch, head, attempt, base=None, base_sha=None, recheck=False, asked=False):
         check = self.db.execute("INSERT INTO checks (project, branch, number, head_sha, name, status, attempt, base,"
                                 " base_sha, recheck) VALUES (?, ?, ?, ?, 'test', 'queued', ?, ?, ?, ?)",
                                 (project, branch, self.review_number(project, branch), head, attempt, base, base_sha,
                                  int(recheck))).lastrowid
         extra = {"base": base, "base_sha": base_sha, "recheck": True} if recheck else {}
+        if asked:
+            extra["asked"] = True
         self._event(project, None, "check-queued", check=check, branch=branch, head=head, attempt=attempt, **extra)
         return check
 
@@ -176,6 +228,19 @@ class ChecksMixin:
         with self.write():
             self._project(project)
             return self._check_queue(project, branch, head, 1, base, base_sha, recheck)
+
+    def check_ask(self, project, branch, head):
+        """
+        Queues a check of `head` on `branch` that an agent asked for, as `review checks --watch` asks for one of a
+        draft's head, and returns its id; None when a check of the head waits, runs, or ended with a result already.
+        """
+        marks = ", ".join("?" * len(UNCHECKED))
+        with self.write():
+            self._project(project)
+            if self.db.execute(f"SELECT 1 FROM checks WHERE project = ? AND branch = ? AND head_sha = ?"
+                               f" AND status NOT IN ({marks}) LIMIT 1", (project, branch, head, *UNCHECKED)).fetchone():
+                return None
+            return self._check_queue(project, branch, head, 1, asked=True)
 
     def base_moved(self, project, branch, base_sha):
         """

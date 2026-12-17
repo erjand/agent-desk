@@ -1,11 +1,12 @@
 // The GitHub sidebar: each place the desk touches GitHub and how it last went, in the notice rows' tones, as one table
 // in the Runners sidebar's look: the shown projects' main and agent branches, then the backup once.
 import { html } from './vendor/preact-htm.js'
+import { SideClose } from './app-parts.js'
 import { ProjectCell, projectWidth } from './app-runners.js'
 import { githubRows, ready, shownDesks, ui } from './app-state.js'
 
 /** The GitHub rows for the projects shown, as `githubRows` gives them, each as `{ desk, row }`. */
-export function shownGithubRows() {
+function shownGithubRows() {
   return githubRows(shownDesks().filter(ready))
 }
 
@@ -40,7 +41,9 @@ export function GitHub() {
   return html`<aside class="runners-side github-side" aria-label="GitHub"
     style=${{ '--chip-width': `${projectWidth()}ch` }}>
     <div class="side-head"><h2>GitHub</h2>
-      ${failing > 0 ? html`<span class="counter warning">${failing} failing</span>` : null}</div>
+      ${failing > 0 ? html`<span class="counter warning">${failing} failing</span>` : null}
+      <${SideClose} side="github" />
+    </div>
     ${rows.length === 0 ? html`<p class="muted">No board has been read yet.</p>` : html`<table
       class=${`runners-table github-table ${all ? 'all' : ''}`}>
       <colgroup>

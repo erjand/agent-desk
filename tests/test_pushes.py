@@ -5,6 +5,7 @@ moves origin as someone else would."""
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -337,6 +338,89 @@ class PushBranchTest(PushCase):
             self.assertEqual(pushes.main(["pushes.py", "push", str(self.main), "agent/issue-7"]), 1)
             self.assertEqual(pushes.main(["pushes.py", "push", str(self.main), "main"]), 2)
         self.assertIn("Couldn't push agent/issue-7", out.getvalue())
+
+
+# What git printed for agent/issue-950's push, whose pre-push hook found a Git LFS object missing from the local store.
+LFS_MISSING = ("Git LFS upload failed:\n  (missing) world/art/village/village.blend (4d7a2146)\n"
+               "  (missing) world/art/village/well.blend (9e1f0c33)\n"
+               "hint: Your push was rejected due to missing or corrupt local objects.\n"
+               "hint: You can disable this check with: `git config lfs.allowincompletepush true`\n")
+CLOSING = "error: failed to push some refs to 'github.com:owner/repo.git'\n"
+
+
+class WhatFailedTest(unittest.TestCase):
+    def failed(self, stdout="", stderr=""):
+        return pushes.what_failed(subprocess.CompletedProcess([], 1, stdout, stderr))
+
+    def test_git_lfs_names_the_object_it_couldnt_upload(self):
+        self.assertEqual(self.failed(LFS_MISSING, CLOSING),
+                         "Git LFS upload failed: (missing) world/art/village/village.blend (4d7a2146) and 1 more")
+        self.assertEqual(self.failed(LFS_MISSING.replace("  (missing) world/art/village/well.blend (9e1f0c33)\n", ""),
+                                     CLOSING),
+                         "Git LFS upload failed: (missing) world/art/village/village.blend (4d7a2146)")
+
+    def test_git_lfs_reasons_without_an_object(self):
+        self.assertEqual(self.failed(LFS_MISSING.split("\n", 3)[3], CLOSING),
+                         "Your push was rejected due to missing or corrupt local objects.")
+        server = ('Remote "origin" does not support the Git LFS locking API. Consider disabling it with:\n'
+                  '  $ git config lfs.https://example.com/lfs.locksverify false\n'
+                  'batch response: Post "https://example.com/lfs/objects/batch": dial tcp: connection refused\n')
+        self.assertEqual(self.failed("", server + CLOSING),
+                         'batch response: Post "https://example.com/lfs/objects/batch": dial tcp: connection refused')
+
+    def test_git_says_why_before_its_closing_line(self):
+        self.assertEqual(self.failed("", "error: src refspec agent/x does not match any\n" + CLOSING),
+                         "error: src refspec agent/x does not match any")
+        self.assertEqual(self.failed("", CLOSING), CLOSING.strip())
+        self.assertEqual(self.failed("To origin\n!\trefs/heads/a:refs/heads/a\t[rejected] (fetch first)\nDone\n",
+                                     CLOSING), "[rejected] (fetch first)")
+        self.assertEqual(self.failed(), "git failed")
+
+
+class LimitTest(PushCase):
+    def pointer(self, name, oid, size):
+        (self.main / name).write_text(f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+
+    def test_a_push_waits_longer_for_the_git_lfs_objects_origin_lacks(self):
+        refs = ["refs/heads/agent/issue-7"]
+        git(self.main, "checkout", "-q", "-b", "agent/issue-7", "main")
+        self.assertEqual(pushes.push_seconds(self.main, refs), pushes.PUSH_SECONDS)
+        # Two files point to one object, which uploads once.
+        self.pointer("world.blend", "a" * 64, 3_000_000)
+        self.pointer("copy.blend", "a" * 64, 3_000_000)
+        self.pointer("well.blend", "b" * 64, 1_000_000)
+        git(self.main, "add", ".")
+        git(self.main, "commit", "-q", "-m", "world")
+        git(self.main, "checkout", "-q", "main")
+        self.assertEqual(pushes.lfs_bytes(self.main, refs), 4_000_000)
+        self.assertEqual(pushes.push_seconds(self.main, refs), pushes.PUSH_SECONDS + 4_000_000 // pushes.LFS_RATE)
+        self.assertEqual(pushes.push_seconds(self.main, ["refs/heads/main"]), pushes.PUSH_SECONDS)
+        self.tick()
+        self.assertEqual(pushes.push_seconds(self.main, refs), pushes.PUSH_SECONDS)
+
+    def test_the_push_gets_the_limit_and_one_that_runs_out_says_so(self):
+        self.branch("agent/issue-7")
+        with mock.patch.object(pushes, "push_seconds", return_value=0) as limit:
+            self.tick()
+        limit.assert_called_once_with(self.main, ["refs/heads/agent/issue-7"])
+        self.assertEqual(self.state["branchesError"], "git push took longer than 0 seconds")
+
+    @unittest.skipUnless(shutil.which("git-lfs"), "needs git-lfs")
+    def test_a_branch_missing_a_git_lfs_object_records_git_lfss_reason(self):
+        git(self.main, "lfs", "install", "--local")
+        git(self.main, "checkout", "-q", "-b", "agent/issue-950", "main")
+        git(self.main, "lfs", "track", "*.blend")
+        (self.main / "village.blend").write_bytes(os.urandom(2000))
+        git(self.main, "add", ".")
+        git(self.main, "commit", "-q", "-m", "village")
+        git(self.main, "checkout", "-q", "main")
+        store = Path(git(self.main, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "lfs" / "objects"
+        for stored in store.rglob("*"):
+            if stored.is_file():
+                stored.unlink()
+        self.tick()
+        self.assertEqual(self.state["branches"], ["agent/issue-950"])
+        self.assertRegex(self.state["branchesError"], r"^Git LFS upload failed: \(missing\) village\.blend \(\w+\)$")
 
 
 if __name__ == "__main__":

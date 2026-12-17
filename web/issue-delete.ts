@@ -21,10 +21,10 @@ export async function deletable(desk: Desk, number: number): Promise<boolean> {
 export async function deleteIssue(desk: Desk, sent: { number?: unknown }): Promise<{ number: number } | Refusal> {
   const number = sent.number
   if (typeof number !== 'number' || !Number.isInteger(number) || number < 1) {
-    return { status: 400, error: 'a delete names one issue number' }
+    return { status: 400, error: 'a delete needs one issue number' }
   }
   if (storedItem(desk.repo, number)?.kind !== 'issue') {
-    return { status: 404, error: `#${number} is no issue here` }
+    return { status: 404, error: `#${number} isn't an issue in this project` }
   }
   const done = await runStore(desk, ['issue', 'delete', String(number), '--repo', desk.repo, '--yes'], '')
   return 'error' in done ? { status: 409, error: done.error } : { number }

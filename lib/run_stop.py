@@ -15,7 +15,8 @@ SESSION_SLACK seconds. A background task started by an earlier call runs in an o
 process sits in agent_run.py's session, so neither is ever among them.
 
 For Codex, the run requires a process under the CLI whose arguments match the waiting command and whose start time
-fits the call. It stops that process and its descendants even if they share the CLI's session.
+fits the call. A match below another match is a fork of it, such as a subshell, and doesn't count as a second one. The
+run stops the matching process and its descendants even if they share the CLI's session.
 
 The run writes a line to the end of the command's output file first, so the agent reads that the user stopped it, then
 sends TERM to every process, and KILL to any left after TERM_GRACE seconds. claude -p hands the agent the command's
@@ -32,6 +33,8 @@ import stat
 import time
 from datetime import datetime
 from pathlib import Path
+
+from agent_log import span
 
 # How often a run checks for an ask, and how long the command waits for the answer, in seconds.
 ASK_POLL = 0.5
@@ -76,7 +79,7 @@ def ask(run, wait=ASK_WAIT):
         return said
     base.with_suffix(".ask").unlink(missing_ok=True)
     raise StopError(f"Run {run} didn't answer within {wait:g} s. A run that started before agent-desk could stop a "
-                    "command never answers; `agent-desk pause` stops the whole run.")
+                    "command doesn't answer; `agent-desk pause` stops the whole run.")
 
 
 def stop_command(desk, project, number, wait=ASK_WAIT):
@@ -189,6 +192,9 @@ def codex_shell(table, cli, skip, command, waited):
         elif simple and argv == simple:
             execs.append(table[pid])
     matches = matches or execs
+    # A fork without an exec, such as a Bash subshell, keeps its parent's arguments, so only the topmost match counts.
+    forks = {pid for one in matches for pid in below(table, one["pid"])}
+    matches = [one for one in matches if one["pid"] not in forks]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -231,10 +237,6 @@ def named(names):
     return ", ".join(f"{name} ×{count}" if count > 1 else name for name, count in counts.items())
 
 
-def span(seconds):
-    return f"{int(seconds)} s" if seconds < 60 else f"{int(seconds // 60)} min"
-
-
 def stop(call, root, skip=(), grace=TERM_GRACE, codex_pid=None):
     """
     Ends the processes of `call`, the newest waiting tool call as agent_run.Tasks.call gives it, with `command` its
@@ -253,19 +255,25 @@ def stop(call, root, skip=(), grace=TERM_GRACE, codex_pid=None):
         if codex_pid is not None:
             return [], f"The run waits on {what}. Could not identify one matching Codex shell."
         return [], f"The run waits on {what}, which runs no command to stop, so nothing was stopped."
-    pid = leader["pid"]
-    if gone(pid, leader["start"]):
+    shell = leader["pid"]
+    if gone(shell, leader["start"]):
         return [], f"The command in {what} already ended."
-    tell(pid, f"agent-desk: the user stopped this command after {span(call['waited'])}, so it failed. Go on "
+    tell(shell, f"agent-desk: the user stopped this command after {span(call['waited'])}, so it failed. Go on "
          "without its result, and say in your review that the user stopped it.")
+    targets = {shell: leader}
 
     def members(snapshot):
-        if leader["sid"] == pid:
-            return call_tree(snapshot, root, pid, skip)
-        shell = snapshot.get(pid)
-        return {pid, *below(snapshot, pid)} - set(skip) if shell and shell["start"] == leader["start"] else set()
+        """
+        The pids in snapshot of the command's processes: every target still there and those below it, so a process
+        whose parent outlived the shell counts, and the shell's whole session when it leads one.
+        """
+        found = call_tree(snapshot, root, shell, skip) if leader["sid"] == shell else set()
+        for pid, one in targets.items():
+            if pid in snapshot and snapshot[pid]["start"] == one["start"]:
+                found.update((pid, *below(snapshot, pid)))
+        return found - set(skip)
 
-    targets = {target: table[target] for target in members(table)}
+    targets.update({pid: table[pid] for pid in members(table)})
     ended, killed = [], []
     for sig in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + (grace if sig == signal.SIGTERM else 1)

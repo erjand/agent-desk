@@ -1,23 +1,4 @@
-"""
-The dispatcher's answers to comments sent to the agent, and its cleanups after agent reviews end. `Dispatcher` in
-`lib/dispatch.py` inherits `CommentsMixin`, whose methods use the dispatcher's `answered_to`, `cleaned_to`, `desk`,
-`desk_lib`, `ended`, `say`, and `systemd`.
-
-A comment with `to_agent` set, as the page's Send to agent and the pane's Fix post, asks for an agent run the way an
-@agent comment did in the agent workflow: on an idea, an open issue labelled `idea` in no agent state, as the board's
-Ideas column shows it, an `idea-<n>` discussion run, which holds the issue's `agent-<n>` target and an agent slot for at
-most lib/dispatch.py's DISCUSS_MINUTES and leaves the issue's state alone; on any other issue, a run of that issue; on a
-review from `agent/issue-<n>`, a run of issue n that replies on the review; on a review from any other `agent/<slug>`
-branch, a `pr-<n>` run that carries the comment in REQUEST. A review from any other branch gets a note saying so, and a
-comment an agent wrote asks for nothing. An issue or review labelled `benchmark` asks with the benchmark limit. It
-records its answer to each such comment in the store, and on start and on each reconcile it answers the comments sent
-since the last answer, so a comment sent while it was down still asks for its run.
-
-When an agent/* review merges or closes without merging, the dispatcher starts `agent-desk clean <branch> <merged>`
-in a unit of its own, from the review's event. It records each cleanup it starts in the store, and on start and on
-each reconcile it starts the cleanups of the reviews that ended since the last one, so a review that ended while it
-was down, or whose cleanup failed to start, still gets one.
-"""
+"""Handle agent comments and review cleanups. See The dispatcher in `docs/reference.md`."""
 
 import contextlib
 import os
@@ -31,16 +12,13 @@ from run_units import CARRIED_ENV, PRIORITY, SLICE, checkout_of
 AGENT_STATES = ("queued", "in-progress", "waiting")
 WRONG_BRANCH_NOTE = ("Send to agent works only on reviews from `agent/<slug>` branches, and this one is from "
                      "`{branch}`.")
-# The branches whose reviews a comment sent to the agent works: an issue's, and any other agent branch.
 ISSUE_BRANCH = re.compile(r"agent/issue-(\d+)")
 AGENT_BRANCH = re.compile(r"agent/[a-z0-9][a-z0-9-]*")
-# A cleanup's time limit.
 CLEAN_MINUTES = 15
 
 
 def is_idea(item):
-    """Whether an issue from Store.item is an idea, as isIdea in inbox/hooks/board.ts reads it: open, labelled `idea`,
-    and in no agent state."""
+    """Apply the Ideas column's `isIdea` rule from `inbox/hooks/board.ts` to open issues."""
     return (item["kind"] == "issue" and item["status"] not in (*AGENT_STATES, "closed")
             and any(label["name"] == "idea" for label in item["labels"]))
 
@@ -58,9 +36,8 @@ class CommentsMixin:
 
     def answer_comments(self):
         """
-        Answers each comment sent to the agent since `answered_to`, oldest first, from its `comment-added` event:
-        those sent while the dispatcher was down, and those whose answer failed to write. The first start on a store
-        with no answer recorded starts from the newest event, so it asks for no runs for old or imported comments.
+        Answer comments sent to the agent in event order. With no recorded answer, start at the newest event to
+        skip old and imported comments.
         """
         if self.desk.schema_newer():
             return
@@ -76,9 +53,8 @@ class CommentsMixin:
 
     def ask_agent(self, event):
         """
-        Asks for the agent run a comment sent to the agent asks for, from its `comment-added` event, as the module's
-        docstring describes, and returns the run's id, or None when it asks for none. It records its answer in the
-        same transaction, so a restart neither answers the comment again nor skips it.
+        Handle a `comment-added` event and return the requested run ID, or None. Record the answer in the same
+        transaction as the request so a restart processes each comment once.
         """
         comment = event["payload"]["comment"]
 
@@ -133,11 +109,9 @@ class CommentsMixin:
 
     def clean(self, event):
         """
-        Starts `agent-desk clean <branch> <merged>` for an agent/* review that merged, from its `review-merged` event,
-        or closed, from its `state-changed` event, with any close reason. The `state-changed` event a merge writes
-        about itself starts nothing more. The cleanup runs in a unit of its own, so it outlives the dispatcher restart
-        that its fast-forward of agent-desk's main checkout may cause. Returns False when the cleanup failed to start,
-        and True when it started, or when the event asks for none or for one started already.
+        Start cleanup for an agent review's merge or close event. Use a separate unit so cleanup survives a
+        dispatcher restart if it fast-forwards agent-desk's main checkout. Return False when startup fails and the
+        event needs a retry.
         """
         if event["id"] <= self.cleaned_to or event["id"] in self.ended:
             return True

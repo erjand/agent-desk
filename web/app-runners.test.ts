@@ -4,7 +4,7 @@ import { afterEach, test } from 'node:test'
 
 import { drawWith, ui } from './app-state.js'
 import { AgentSlotsRow, GpuSlotsRow, PROJECT_WIDTH_LIMIT, ProjectCell, projectWidth, Runner, Runners, runnerCard,
-  SlotRow } from './app-runners.js'
+  SlotRow, WorktreeModeRow } from './app-runners.js'
 
 // The posts the page sent, which the stubbed fetch answers with an empty 200.
 const posted: { path: string; data: unknown }[] = []
@@ -188,6 +188,38 @@ test('a project\'s agent stepper shows its count, and with an override the confi
   assert.deepEqual(buttons(none()).map(one => one.props.disabled), [true, true, true])
 })
 
+test('a project\'s worktree switch presses its mode, sets the other, and with an override shows Reset to the config\'s',
+  async () => {
+  ui.server = { desks: [{ id: 'game', title: 'Game', board: null, cards: [] }] }
+  const buttons = (drawn: Drawn) => elementsOf(drawn).filter(one => one.type === 'button') as Element[]
+  const plain = WorktreeModeRow({ desk: 'game', worktree: { count: 'worktrees', config: 'worktrees', override: false } })
+  assert.equal(squash(textOf(plain)), 'checkout Worktrees Branch')
+  assert.deepEqual(buttons(plain).map(one => one.props['aria-pressed']), ['true', 'false'])
+  const branch = WorktreeModeRow({ desk: 'game', worktree: { count: 'branch', config: 'worktrees', override: true } })
+  assert.equal(squash(textOf(branch)), 'checkout Worktrees Branch Reset')
+  assert.deepEqual(buttons(branch).map(one => one.props['aria-pressed']), ['false', 'true', undefined])
+  assert.equal(buttons(branch)[2]?.props.title, 'Back to Worktrees, which .agent-desk.json sets')
+  for (const button of buttons(branch)) {
+    await (button.props.onClick as () => Promise<void>)()
+  }
+  // Pressing the mode already on sends nothing.
+  assert.deepEqual(posted, [{ path: '/api/slots', data: { desk: 'game', worktree: 'worktrees' } },
+    { path: '/api/slots', data: { desk: 'game', reset: 'worktree' } }])
+  ui.slotsSaving.add('game')
+  const saving = WorktreeModeRow({ desk: 'game', worktree: { count: 'branch', config: 'worktrees', override: true } })
+  assert.deepEqual(buttons(saving).map(one => one.props.disabled), [true, true, true])
+})
+
+test('the worktree switch sits under the steppers in its project\'s group', () => {
+  ui.server = { desks: [{ id: 'game', title: 'Game', cards: [], agentSlots: { count: 2, config: 2, override: false },
+    worktreeMode: { count: 'branch', config: 'branch', override: false },
+    board: { error: null, runners: [], checks: [], slots: [{ kind: 'chore', busy: 0, total: 1 }] } }] }
+  const [group] = elementsOf(Runners({ shown: new Set() })).filter(one => one.type === 'tbody')
+  const rows = elementsOf(group as Drawn).filter(one => one.type === 'tr')
+  assert.deepEqual(rows.map(one => squash(textOf(one))),
+    ['Game agent − 2 + slots', 'checkout Worktrees Branch', 'chore free'])
+})
+
 test('the stepper leads its project\'s group, which a project at 0 agent slots keeps', () => {
   const runner = (key: string, kind: string, number: number) => ({ key, runner: kind, number, title: key, text: key })
   const game = { id: 'game', title: 'Game', cards: [], agentSlots: { count: 0, config: 2, override: true },
@@ -221,7 +253,7 @@ test('a project\'s gpu stepper shows the agent count while unset, never more, an
 
   const set = GpuSlotsRow({ desk: 'game', agents, gpu: { count: 1, config: 2, override: true }, busy: 0 })
   assert.equal(squash(textOf(set)), 'gpu − 1 of 2 + slot Reset')
-  assert.equal(buttons(set)[2]?.props.title, 'Back to the 2 gpu slots .agent-desk.json sets')
+  assert.equal(buttons(set)[2]?.props.title, 'Back to the 2 gpu slots that .agent-desk.json sets')
   for (const button of buttons(set)) {
     await (button.props.onClick as () => Promise<void>)()
   }
@@ -244,4 +276,19 @@ test('the gpu stepper sits under the agent stepper, and each agent slot working 
   assert.equal(classOf(cellsOf(rows[1] as Element)[1] as Element), 'runner full')
   const marks = (row: Element | undefined) => elementsOf(row as Drawn).filter(one => classOf(one) === 'gpu-mark').length
   assert.deepEqual([marks(rows[2]), marks(rows[3])], [1, 0])
+})
+
+test("the X at the right end of the head hides the sidebar, as the header's button does, and remembers it", () => {
+  const saved: [string, string][] = []
+  Object.assign(globalThis, { localStorage: { setItem: (key: string, value: string) => saved.push([key, value]) } })
+  ui.server = { desks: [] }
+  ui.side = 'runners'
+  const head = elementsOf(Runners({ shown: new Set() })).find(one => classOf(one) === 'side-head') as Element
+  const close = elementsOf(head).filter(one => one.type === 'button').at(-1) as Element
+  assert.deepEqual([close.props.class, close.props['aria-label'], close.props.title],
+    ['close-detail', 'Close', 'Close (\\)'])
+  ;(close.props.onClick as () => void)()
+  assert.equal(ui.side, null)
+  assert.deepEqual(saved, [['side-shown', 'null']])
+  Reflect.deleteProperty(globalThis, 'localStorage')
 })

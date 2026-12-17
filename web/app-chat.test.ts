@@ -94,7 +94,8 @@ test('an empty chat says what it does, offers no starter questions, and sends no
   ui.server = { desks }
   const drawn = Chat({ card: null })
   assert.match(squash(textOf(classed(drawn, 'chat-empty')[0]?.props.children as Drawn)), /^Ask Claude Code/)
-  assert.deepEqual(buttons(drawn), [{ text: 'Clear Chat', disabled: true }, { text: 'Send', disabled: true }])
+  assert.deepEqual(buttons(drawn), [{ text: 'Clear Chat', disabled: true }, { text: '', disabled: false },
+    { text: 'Send', disabled: true }])
   assert.equal(squash(textOf(classed(drawn, 'chat-context')[0]?.props.children as Drawn)), 'No card selected')
   ui.chat.draft = 'Hello'
   assert.deepEqual(buttons(Chat({ card: null })).at(-1), { text: 'Send', disabled: false })
@@ -103,7 +104,7 @@ test('an empty chat says what it does, offers no starter questions, and sends no
 test('a selected card names itself under the box and adds no button', () => {
   ui.server = { desks }
   const drawn = Chat({ card: { desk: 'yard', number: 12, pr: 30 } })
-  assert.deepEqual(buttons(drawn).map(one => one.text), ['Clear Chat', 'Send'])
+  assert.deepEqual(buttons(drawn).map(one => one.text), ['Clear Chat', '', 'Send'])
   assert.equal(squash(textOf(classed(drawn, 'chat-context')[0]?.props.children as Drawn)), 'About #12 in Yard')
 })
 
@@ -144,4 +145,15 @@ test('the Chat takes the side column in place of Runners or History, and its box
   assert.deepEqual([ui.side, ui.chat.focus], ['chat', true])
   toggleSide('chat')
   assert.deepEqual([ui.side, ui.chat.focus], [null, false])
+})
+
+test('the X after Clear Chat hides the Chat', () => {
+  ui.server = { desks }
+  ui.side = 'chat'
+  const head = classed(Chat({ card: null }), 'side-head')[0] as Element
+  const shown = elementsOf(head).filter(one => one.type === 'button')
+  assert.deepEqual(shown.map(one => one.props.title), ['Forget this conversation and start a new session',
+    'Close (`)'])
+  ;(shown[1]!.props.onClick as () => void)()
+  assert.equal(ui.side, null)
 })

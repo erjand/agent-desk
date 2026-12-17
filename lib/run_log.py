@@ -14,7 +14,9 @@ started, which pick its model and effort, and why it started: `new` on a fresh b
 time limit cut off or that stopped early, or `feedback` returning to a branch with a new request. Each result lands in
 the run's row of the store's `runs` table, where the web page reads how each chore's speed and merged reviews change
 with its model and effort, and what each merged review cost. How the run ended, such as `stopped` for one that stopped
-early, is lib/run_end.py's to record.
+early, is lib/run_end.py's to record. A store that stays busy past its timeout gets the retries of
+`store.retry_busy`. A write that fails even so prints one line naming the run and the error and exits 1, which the
+run's scripts ignore, so a lost result never fails the run.
 
 `import` copies the runs in the log agent-desk kept before the store, by default runs.jsonl in its state folder, into
 the `runs` table as finished runs, so the page counts them too. A line names its project in `repo`, its chore by the
@@ -231,11 +233,11 @@ def main(argv, environ=os.environ, store=None):
         run = environ.get("AGENT_DESK_RUN", "")
         if not run.isdigit() or not argv[2]:
             return 0
-        store = store or Store()
         try:
-            store.run_session(int(run), argv[2])
-        except StoreError as error:
-            print(f"agent-desk: {error}", file=sys.stderr)
+            store = store or Store()
+            stores.retry_busy(lambda: store.run_session(int(run), argv[2]))
+        except (StoreError, sqlite3.Error) as error:
+            print(f"agent-desk: Could not record run {run}'s session: {error}", file=sys.stderr)
             return 1
         return 0
     args, labels, start = options(argv[2:])
@@ -251,12 +253,14 @@ def main(argv, environ=os.environ, store=None):
         text = Path(stream).read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    store = store or Store()
+    result = result_of(text)
     try:
-        store.run_result(int(run), model=model or None, effort=effort or None, **result_of(text),
-                         review=int(review) if review.isdigit() else None, labels=labels, start=start)
-    except StoreError as error:
-        print(f"agent-desk: {error}", file=sys.stderr)
+        store = store or Store()
+        stores.retry_busy(lambda: store.run_result(int(run), model=model or None, effort=effort or None, **result,
+                                                   review=int(review) if review.isdigit() else None, labels=labels,
+                                                   start=start))
+    except (StoreError, sqlite3.Error) as error:
+        print(f"agent-desk: Could not record run {run}'s result: {error}", file=sys.stderr)
         return 1
     return 0
 

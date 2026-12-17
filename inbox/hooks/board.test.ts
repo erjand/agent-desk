@@ -2,7 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 import type { Row } from '../types'
 import { agentWork, ago, backupOf, byListOrder, choreColumns, choreLines, cite, fetchBoard, githubRows, heldBy,
-  isBacklog, isIdea, isInFlight, linkOf, mergeQueueOf, originRow, stackedOn, stopOf, stoppedRow, when } from './board.ts'
+  isBacklog, isIdea, isInFlight, linkOf, mergeNote, mergeQueueOf, originRow, stackedOn, stopOf, stoppedRow, syncRow,
+  when } from './board.ts'
 import type { BackupState, Host, StoreBoard } from './board.ts'
 import { BOARD_READ, NOW, issue, review, storeHost, storeOf } from './board.fixtures.ts'
 import { GOLDEN } from './board.golden.ts'
@@ -72,7 +73,7 @@ test('each column comes from the store: an issue\'s state, its blockers and labe
     queue: { queue: [{ pr: 83, note: 'checks running' }], dropped: [], ahead: 2, push: { state: 'ok' } },
     at: '12:00 +0000',
   })
-  const host = storeHost(store, argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"` && argv[4] === log
+  const host = storeHost(store, argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` && argv[4] === log
     ? 'docs/x.md:3: error: bad link\n' : ''))
   const board = await fetchBoard(host, { root: '/x', main: '/x' })
   expect(board.error).toBeNull()
@@ -101,7 +102,7 @@ test('each column comes from the store: an issue\'s state, its blockers and labe
 
 test('the golden read tests/test_board.py checks builds every column, from one command and a failed check\'s log',
   async () => {
-  const host = storeHost(GOLDEN, argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"`
+  const host = storeHost(GOLDEN, argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"`
     && argv[4] === '/state/checks/org__game/9.log' ? 'src/map.ts:4: error: no tiles\n' : ''),
   Date.parse('2026-11-10T12:00:00Z'))
   const board = await fetchBoard(host, { root: '/x', main: '/x' })
@@ -113,7 +114,7 @@ test('the golden read tests/test_board.py checks builds every column, from one c
   // Nobody picked serial #4, so it waits for Start too.
   expect(board.queued.map(row => [row.key, row.note, row.actions])).toEqual([
     ['rerun-pr-15', 'fixing conflicts', ['open']],
-    ['queued-2', 'picked', ['open', 'unpick', 'to-open', 'close', 'down', 'bottom']],
+    ['queued-2', 'you pressed Start', ['open', 'unpick', 'to-open', 'close', 'down', 'bottom']],
     ['waiting-3', 'waiting on #1', ['open', 'to-open', 'close', 'up', 'down', 'top', 'bottom']],
     ['waiting-4', 'waiting on #5', ['open', 'start', 'to-open', 'close', 'up', 'top']]])
   // #9's run stalled at 11:48 in a test that left the CPU idle.
@@ -141,8 +142,8 @@ test('the golden read tests/test_board.py checks builds every column, from one c
     next: 'Mon Nov 16 08:41' }])
   // The golden project has no checkout, so only the backup shows in the GitHub group.
   expect(board.github?.map(row => [row.key, row.note, row.notice])).toEqual([['github-backup',
-    'last commit Oct 30 11:50, last push Oct 30 11:10, a commit waits for the hourly push', 'muted']])
-  expect(host.asked.map(argv => argv[2])).toEqual([BOARD_READ, `exec python3 -B ${FAILURES} log "$1"`])
+    'last commit Oct 30 11:50, last push Oct 30 11:10, unpushed commits; agent-desk pushes once an hour', 'muted']])
+  expect(host.asked.map(argv => argv[2])).toEqual([BOARD_READ, `exec python3 -B ${FAILURES} first "$1"`])
 })
 
 test('Unblock frees an issue on hold or behind open blockers, and not one waiting on a stacked PR\'s base',
@@ -314,7 +315,7 @@ test('the merge queue shows in Merging, and a PR that left it says why in Needs 
   async () => {
   const reviews = [review(61), review(62), review(63), review(64)]
   // #64's agent pushed a fix after it left the queue.
-  const tick = { queue: [{ pr: 63, note: 'checks running' }, { pr: 61, note: 'after #63' }],
+  const tick = { queue: [{ pr: 63, note: 'checks running' }, { pr: 61, note: 'waiting' }],
     dropped: [{ pr: 62, reason: 'checks failed', head: 'h62' }, { pr: 64, reason: 'conflicts with main',
       head: 'h0' }] }
   const board = await fetchBoard(storeHost(storeOf({ reviews, queue: tick })), { root: '/x', main: '/x' })
@@ -323,7 +324,7 @@ test('the merge queue shows in Merging, and a PR that left it says why in Needs 
   expect(board.needs[0]?.text).toBe('review  PR 62  (left the merge queue: checks failed)')
   expect(board.merging.map(row => [row.key, row.text])).toEqual([
     ['merging-63', 'PR 63  (checks running)'],
-    ['merging-61', 'PR 61  (after #63)'],
+    ['merging-61', 'PR 61  (waiting)'],
   ])
   expect(board.merged).toEqual([])
 })
@@ -331,20 +332,20 @@ test('the merge queue shows in Merging, and a PR that left it says why in Needs 
 test('a merging review whose auto-fix or branch check the dispatcher holds says why, and the reviews behind it wait',
   async () => {
   const reviews = [review(298, { mergeable: 'CONFLICTING' }), review(300), review(303)]
-  const queue = { queue: [{ pr: 298, note: 'conflicts with main; auto-fix resolving' }, { pr: 300, note: 'after #298' },
-    { pr: 303, note: 'after #300' }], dropped: [] }
+  const queue = { queue: [{ pr: 298, note: 'conflicts with main; auto-fix resolving' }, { pr: 300, note: 'waiting' },
+    { pr: 303, note: 'waiting' }], dropped: [] }
   const fix = (extra: object) => [{ id: 600, kind: 'fix', target: '298', status: 'requested', unit: null,
     started_at: null, ...extra }]
   const board = async (parts: Partial<StoreBoard>) => fetchBoard(storeHost(storeOf({ reviews, queue, ...parts })),
     { root: '/x', main: '/x' })
   const memory = await board({ runs: fix({ gate: 'memory', reason: 'memory: 5.3 GB free of 1 GB + 8 GB reserve' }) })
   expect(memory.merging.map(row => [row.key, row.note])).toEqual([
-    ['merging-298', 'conflicts with main; auto-fix waits for memory: 5.3 GB free of 1 GB + 8 GB reserve'],
-    ['merging-300', 'after #298'], ['merging-303', 'after #300']])
-  expect(memory.merging[0]?.text).toBe('PR 298  (conflicts with main; auto-fix waits for memory: 5.3 GB free of 1 GB '
+    ['merging-298', 'conflicts with main; auto-fix waiting for memory: 5.3 GB free of 1 GB + 8 GB reserve'],
+    ['merging-300', undefined], ['merging-303', undefined]])
+  expect(memory.merging[0]?.text).toBe('PR 298  (conflicts with main; auto-fix waiting for memory: 5.3 GB free of 1 GB '
     + '+ 8 GB reserve)')
   const slot = await board({ runs: fix({ gate: 'slot', reason: 'a free fix slot' }) })
-  expect(slot.merging[0]?.note).toBe('conflicts with main; auto-fix waits for a free fix slot')
+  expect(slot.merging[0]?.note).toBe('conflicts with main; auto-fix waiting for a free fix slot')
   // A fix the dispatcher records no reason for, or one that works, leaves the note as the queue wrote it.
   for (const runs of [fix({}), fix({ status: 'running', unit: 'u.service', gate: 'slot', reason: 'a free fix slot' })]) {
     expect((await board({ runs })).merging[0]?.note).toBe('conflicts with main; auto-fix resolving')
@@ -352,12 +353,64 @@ test('a merging review whose auto-fix or branch check the dispatcher holds says 
   // A review's own check, and a batch's on its merge-queue/ branch, say why they wait the same way.
   const own = await board({ queue: { queue: [{ pr: 300, note: 'checks starting' }], dropped: [] },
     waitingChecks: [{ branch: 'agent/issue-299', review: 300, head: 'h300', gate: 'slot', reason: 'a free check slot' }] })
-  expect(own.merging.map(row => row.note)).toEqual(['check waits for a free check slot'])
+  expect(own.merging.map(row => row.note)).toEqual(['check waiting for a free check slot'])
   const batch = await board({ queue: { queue: [{ pr: 300, note: 'batch with #303: checks starting' },
     { pr: 303, note: 'batch with #300: checks starting' }], dropped: [] },
-  waitingChecks: [{ branch: 'merge-queue/1700000000', review: null, head: 'b1', gate: 'mode', reason: 'Resume' }] })
-  expect(batch.merging.map(row => row.note)).toEqual(['batch with #303: check waits for Resume',
-    'batch with #300: check waits for Resume'])
+  waitingChecks: [{ branch: 'merge-queue/1700000000', review: null, head: 'b1', gate: 'mode', reason: 'you to press Resume' }] })
+  expect(batch.merging.map(row => row.note)).toEqual(['batch of 2: check waiting for you to press Resume',
+    'batch of 2: check waiting for you to press Resume'])
+})
+
+test('each merging review has its place, how long it merged or waited, and its check\'s progress', async () => {
+  const reviews = [review(1441), review(1449), review(1450), review(1452)]
+  const now = await storeHost(storeOf({})).now()
+  const ago = (minutes: number) => Math.floor(now / 1000) - minutes * 60
+  const queue = { queue: [
+    { pr: 1441, note: 'merged main; checks starting', state: 'merging', since: ago(4),
+      check: { state: 'running', since: ago(3), late: false, usual: 720, done: 290, total: 580 } },
+    // A review the store no longer has takes no place.
+    { pr: 1, note: 'waiting', state: 'waiting' },
+    { pr: 1449, note: 'waiting', state: 'waiting', since: ago(80),
+      check: { state: 'running', since: ago(21), late: true, usual: 720 } },
+    { pr: 1450, note: 'waiting', state: 'waiting', since: ago(9),
+      check: { state: 'queued', place: 1, of: 2 } },
+    { pr: 1452, note: 'waiting', state: 'waiting', since: ago(0) }], dropped: [] }
+  const board = await fetchBoard(storeHost(storeOf({ reviews, queue })), { root: '/x', main: '/x' })
+  expect(board.merging.map(row => [row.merge?.rank, row.merge?.state, row.time, row.note])).toEqual([
+    [1, 'merging', '4m', 'merged main; 290/580 tests (3m)'],
+    [2, 'waiting', '1h 20m', 'checks running (21m)'],
+    [3, 'waiting', '9m', 'waiting for a check slot, 1st in line'],
+    [4, 'waiting', '<1m', undefined]])
+  expect(board.merging.map(row => [row.merge?.progress, row.merge?.late])).toEqual([[0.5, undefined], [1, true],
+    [undefined, undefined], [undefined, undefined]])
+  expect(board.merging[3]?.text).toBe('PR 1452  (waiting)')
+})
+
+test('a merging review whose check is the only one waiting for a slot gives no place in line', () => {
+  expect(mergeNote('merged main; checks starting', { state: 'queued', place: 1, of: 1 }, 0))
+    .toBe('merged main; waiting for a check slot')
+  expect(mergeNote('waiting', { state: 'queued', place: 12, of: 12 }, 0)).toBe('waiting for a check slot, 12th in line')
+})
+
+test('a merging review names a second try, and how its checks ended before the queue notices', () => {
+  const now = 1_800_000_000_000
+  const runs = { state: 'running' as const, since: now / 1000 - 180, late: false, done: 290, total: 412, attempt: 2 }
+  expect(mergeNote('checks running', runs, now)).toBe('290/412 tests, second try (3m)')
+  const check = (status: string) => [{ name: 'test', status }]
+  expect(mergeNote('checks running', undefined, now, check('failed'))).toBe('checks failed')
+  expect(mergeNote('merged main; checks running', undefined, now, check('passed'))).toBe('merged main; checks passed')
+  expect(mergeNote('checks running', undefined, now, check('running'))).toBe('checks running')
+  // A batch's check runs on a branch of its own, so its members' checks say nothing of it.
+  expect(mergeNote('batch with #4: checks running', undefined, now, check('passed'))).toBe('batch of 2: checks running')
+})
+
+test('a review set aside by the merge queue has no moves, and the others move among themselves', async () => {
+  const queue = { queue: [{ pr: 61, note: 'checks running', state: 'merging' }, { pr: 62, note: 'waiting' },
+    { pr: 63, note: 'its worktree has uncommitted changes', aside: true }], dropped: [] }
+  const board = await fetchBoard(storeHost(storeOf({ reviews: [review(61), review(62), review(63)], queue })),
+    { root: '/x', main: '/x' })
+  expect(board.merging.map(row => [row.key, row.actions])).toEqual([['merging-61', ['open', 'down', 'bottom']],
+    ['merging-62', ['open', 'up', 'top']], ['aside-63', ['open']]])
 })
 
 test('a merge queue stopped on uncommitted changes leads Needs You with a warning, and its review says so in Merging',
@@ -365,7 +418,7 @@ test('a merge queue stopped on uncommitted changes leads Needs You with a warnin
   const reviews = [review(275), review(289)]
   const stopped = { where: 'the main checkout', files: 'README.md' }
   const tick = { queue: [{ pr: 275, note: 'stopped: the main checkout has uncommitted changes to README.md, which the '
-    + 'merge changes', stopped }, { pr: 289, note: 'after #275' }], dropped: [] }
+    + 'merge changes', stopped }, { pr: 289, note: 'waiting' }], dropped: [] }
   const board = await fetchBoard(storeHost(storeOf({ reviews, queue: tick })), { root: '/x', main: '/x' })
   expect(board.needs.map(row => [row.key, row.text, row.notice, row.number])).toEqual([['merge-stopped',
     'merge queue stopped: the main checkout has uncommitted changes to README.md, which #275 changes. Commit, stash, '
@@ -373,20 +426,38 @@ test('a merge queue stopped on uncommitted changes leads Needs You with a warnin
   // The files lead the stopped review's note, so the card's note column cuts the rest; the review behind it waits.
   expect(board.merging.map(row => [row.key, row.state, row.note])).toEqual([
     ['merging-275', 'stopped', 'README.md uncommitted in the main checkout'],
-    ['merging-289', undefined, 'after #275'],
+    ['merging-289', undefined, undefined],
   ])
   // Once the queue moves, the warning goes.
-  const moved = { queue: [{ pr: 275, note: 'checks running' }, { pr: 289, note: 'after #275' }], dropped: [] }
+  const moved = { queue: [{ pr: 275, note: 'checks running' }, { pr: 289, note: 'waiting' }], dropped: [] }
   const after = await fetchBoard(storeHost(storeOf({ reviews, queue: moved })), { root: '/x', main: '/x' })
   expect(after.needs).toEqual([])
   expect(after.merging.map(row => row.state)).toEqual([undefined, undefined])
+})
+
+test('a running sync shows in no row of its own, and a failed one leads Needs You with a warning until it clears', async () => {
+  const reviews = [review(275), review(289)]
+  const queue = (sync: unknown) => ({ queue: [{ pr: 275, note: 'next to merge' }, { pr: 289, note: 'waiting' }],
+    dropped: [], sync })
+  const running = { state: 'running', text: '`just atlas` runs in the main checkout since 10:03, so the merge queue '
+    + 'and the checks wait for it' }
+  const during = await fetchBoard(storeHost(storeOf({ reviews, queue: queue(running) })), { root: '/x', main: '/x' })
+  expect(during.needs).toEqual([])
+  const failed = { state: 'failed', text: 'merge queue held: the sync `just atlas` failed with exit code 2 at 10:33, '
+    + 'so the queue and the checks wait.' }
+  const after = await fetchBoard(storeHost(storeOf({ reviews, queue: queue(failed) })), { root: '/x', main: '/x' })
+  expect(after.needs.map(row => [row.key, row.text, row.notice])).toEqual([['merge-sync', failed.text, 'warning']])
+  // A failed sync holds the checks too, so it shows with an empty queue, and a hold the board can't read shows nothing.
+  expect(syncRow(mergeQueueOf({ queue: [], dropped: [], sync: failed }))?.text).toBe(failed.text)
+  expect(syncRow(mergeQueueOf({ queue: [], dropped: [], sync: { state: 'failed' } }))).toBeNull()
+  expect(syncRow(mergeQueueOf({ queue: [], dropped: [], sync: running }))).toBeNull()
 })
 
 test('a stopped batch names each review it holds, and a stop the board cannot read holds nothing', () => {
   const stopped = { where: 'demo-local', files: 'a.md, b.md, c.md and 2 more' }
   const batch = mergeQueueOf({ queue: [{ pr: 3, note: 'batch with #4, #5: stopped', stopped },
     { pr: 4, note: 'batch with #3, #5: stopped', stopped }, { pr: 5, note: 'batch with #3, #4: stopped', stopped },
-    { pr: 6, note: 'after #5' }], dropped: [] })
+    { pr: 6, note: 'waiting' }], dropped: [] })
   expect(stoppedRow(batch)?.text).toBe('merge queue stopped: demo-local has uncommitted changes to a.md, b.md, c.md '
     + 'and 2 more, which #3, #4 and #5 change. Commit, stash, or undo them.')
   expect(stoppedRow(mergeQueueOf({ queue: [{ pr: 3, note: 'checks running' }], dropped: [] }))).toBeNull()
@@ -436,7 +507,7 @@ test('a run the dispatcher holds shows in Runners while it works and in Queued w
     ['unit-3', 'serial · 20 min left', ['serial:web']], ['unit-5', undefined, undefined],
     ['unit-2', undefined, ['benchmark']]])
   expect(board.queued.map(row => [row.key, row.note, row.request, row.actions])).toEqual([
-    ['rerun-8', 'back to its PR', 4, ['open', 'cancel']], ['request-9', 'waits to start', 9, ['open', 'cancel']]])
+    ['rerun-8', 'going back to its PR', 4, ['open', 'cancel']], ['request-9', 'waiting to start', 9, ['open', 'cancel']]])
   expect(board.needs.map(row => row.key)).toEqual(['stopped-9'])
   const ended = [
     { id: 6, kind: 'agent', target: '9', status: 'failed', unit: 'u6.service', started_at: '2026-10-29T10:00:00Z',
@@ -463,10 +534,10 @@ test('a PR whose comment to the agent the dispatcher hasn\'t answered waits in Q
   // The drafts' issues have no request to cancel until the dispatcher answers the comment. A conflicting draft's agent
   // goes back to fix its conflicts.
   expect(board.queued.map(row => [row.key, row.note, row.request, row.actions])).toEqual([
-    ['rerun-85', 'back to its PR', undefined, ['open']],
+    ['rerun-85', 'going back to its PR', undefined, ['open']],
     ['rerun-87', 'fixing conflicts', undefined, ['open']],
     ['rerun-pr-81', 'fixing conflicts', undefined, ['open']],
-    ['rerun-pr-92', 'back to its PR', undefined, ['open']]])
+    ['rerun-pr-92', 'going back to its PR', undefined, ['open']]])
   expect(board.needs.map(row => row.key)).toEqual(['pr-90'])
 })
 
@@ -509,13 +580,29 @@ test('a PR whose checks fail shows failing with its first error and Fix, and a c
   const excerpt = "Game/Sprite.cs(12,5): error CS0103: The name 'Size' does not exist\n"
     + 'Game/Sprite.cs(13,5): error CS0103: The name \'Width\' does not exist\n'
   const host = storeHost(storeOf({ reviews, fixes: [{ pr: 82, verdict: 'auto-fix on Merge' }, { pr: 'x' }] }),
-    argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"` ? excerpt : ''))
+    argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` ? excerpt : ''))
   const board = await fetchBoard(host, { root: '/fails', main: '/fails' })
   expect(board.needs.map(row => [row.key, row.state, row.note, row.actions])).toEqual([
     ['pr-81', 'failing', "test failed: Sprite.cs(12,5): error CS0103: The name 'Size' does not exist", ['open', 'fix']],
     ['pr-82', 'conflicts', 'auto-fix on Merge', ['open', 'merge', 'fix']],
     ['pr-83', 'review', undefined, ['open', 'merge']],
     ['pr-84', 'review', undefined, ['open', 'merge']],
+  ])
+})
+
+test('a PR whose check ran out of time with no failed test says how often, and Merge can check it again', async () => {
+  const late = (timeouts: number) => [{ name: 'test', status: 'timed-out', attempt: 2, log: '/state/31.log',
+    base: 'main', baseSha: '01840f3c'.repeat(5), timeouts }]
+  const reviews = [review(81, { checks: late(2) }), review(82, { branch: 'feature/x', checks: late(1) }),
+    review(83, { mergeable: 'CONFLICTING', checks: late(3) })]
+  const host = storeHost(storeOf({ reviews }), () => 'PASS gpu instance::tests::draws_after_a_failure')
+  const board = await fetchBoard(host, { root: '/late', main: '/late' })
+  expect(board.needs.map(row => [row.key, row.state, row.note, row.actions])).toEqual([
+    ['pr-81', 'failing', 'test ran out of time twice with no failed test, merged with main at 01840f3',
+      ['open', 'merge', 'fix']],
+    ['pr-82', 'failing', 'test ran out of time once with no failed test, merged with main at 01840f3',
+      ['open', 'merge']],
+    ['pr-83', 'conflicts', undefined, ['open', 'merge', 'fix']],
   ])
 })
 
@@ -528,7 +615,7 @@ test('a ready PR names the base its check merged: a failure names the commit, an
   review(87, { checks: [{ name: 'test', status: 'passed', attempt: 1, base: 'main', baseSha: 'bb', behind: 1 }] }),
   review(88, { checks: [{ name: 'test', status: 'passed', attempt: 1, base: 'main', baseSha: 'cc' }] })]
   const host = storeHost(storeOf({ reviews }),
-    argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"` ? 'tests/frame.rs:9: error: bad header\n' : ''))
+    argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` ? 'tests/frame.rs:9: error: bad header\n' : ''))
   const board = await fetchBoard(host, { root: '/behind', main: '/behind' })
   expect(board.needs.map(row => [row.key, row.state, row.note, row.actions])).toEqual([
     ['pr-85', 'failing', 'test failed merged with main at 01840f3: frame.rs:9: error: bad header', ['open', 'fix']],
@@ -539,7 +626,8 @@ test('a ready PR names the base its check merged: a failure names the commit, an
 })
 
 test('a saved queue the board can\'t read shows an empty queue', () => {
-  const empty = { queue: [], dropped: [], ahead: 0, push: null, agentBranches: null }
+  const empty = { queue: [], dropped: [], ahead: 0, push: null,
+    agentBranches: null, sync: null }
   expect(mergeQueueOf(undefined)).toEqual(empty)
   expect(mergeQueueOf('gh failed')).toEqual(empty)
   expect(mergeQueueOf({ queue: [{ pr: 1, note: 'checks running' }], ahead: 'x', push: { error: 'no state' } }))
@@ -592,13 +680,13 @@ test('the GitHub group counts the agent branches pushed and waiting, and names t
     githubRows(pushQueue(0, push, counts), backupDone, '+0000')[1]
   expect(rowsOf([branches({ pushed: 12, waiting: 0, pushedAt: NOON - 600 })!])).toEqual(
     [['agent branches', '12 pushed, last push Nov 10 11:50', 'muted']])
-  expect(branches({ pushed: 0, waiting: 0 })?.note).toBe('none to push')
+  expect(branches({ pushed: 0, waiting: 0 })?.note).toBe('nothing to push')
   expect(rowsOf([branches({ pushed: 10, waiting: 2, pushedAt: NOON - 600 })!])).toEqual(
-    [['agent branches', '10 pushed, 2 wait for the next push', 'muted']])
+    [['agent branches', '10 pushed, 2 waiting for the next push', 'muted']])
   expect(branches({ pushed: 10, waiting: 2 }, { state: 'retrying', error: 'down', retryIn: 30 })?.note)
-    .toBe("10 pushed, 2 wait for main's push")
+    .toBe("10 pushed, 2 waiting for main's push")
   expect(rowsOf([branches({ pushed: 10, waiting: 1, failed: ['agent/issue-8'], error: '[rejected] (fetch first)' })!]))
-    .toEqual([['agent branches', "10 pushed, 1 wait for the next push; couldn't push agent/issue-8: "
+    .toEqual([['agent branches', "10 pushed, 1 waiting for the next push; couldn't push agent/issue-8: "
       + '[rejected] (fetch first)', 'warning']])
 })
 
@@ -616,7 +704,7 @@ test('the GitHub group gives the backup\'s last commit and push, the push that w
   expect(rowsOf([backup(backupDone)!])).toEqual(
     [['backup', 'last commit Nov 10 13:59, last push Nov 10 13:10', 'muted']])
   expect(backup({ ...backupDone, waiting: true })?.note)
-    .toBe('last commit Nov 10 13:59, last push Nov 10 13:10, a commit waits for the hourly push')
+    .toBe('last commit Nov 10 13:59, last push Nov 10 13:10, unpushed commits; agent-desk pushes once an hour')
   expect(rowsOf([backup({ at: NOON, remote: null, committedAt: NOON - 60, waiting: false })!])).toEqual(
     [['backup', 'last commit Nov 10 13:59, no backup remote', 'muted']])
   expect(rowsOf([backup({ ...backupDone, waiting: true, error: 'the push to origin failed: Connection refused' })!]))
@@ -686,8 +774,8 @@ test('Restart asks again for the newest failed agent run of a stopped issue, unl
   ])
 })
 
-test('a stopped issue and its timed-out run show as one row, while a run on an issue with a review or no stopped row '
-  + 'keeps its own', async () => {
+test('a stopped issue and its failed run show as one row, which names the issue\'s draft, while a run with no stopped '
+  + 'row keeps its own', async () => {
   const ended = (id: number, target: string, status: string, at: string) => ({ id, kind: 'agent', target, status,
     unit: `u${id}.service`, started_at: null, ended_at: at })
   const store = storeOf({
@@ -702,18 +790,103 @@ test('a stopped issue and its timed-out run show as one row, while a run on an i
   const board = await fetchBoard(storeHost(store), { root: '/x', main: '/x' })
   expect(board.needs.map(row => [row.key, row.text, row.number, row.issue, row.pr, row.run, row.rerun, row.since,
     row.log, row.actions])).toEqual([
-    ['failed-unit-1470', 'failed  agent: Issue 1160', 1161, 1160, true, -1470, undefined, '2026-10-29T09:40:00Z',
-      'journalctl --user -u u1470.service', ['open', 'log', 'retry', 'dismiss']],
     ['failed-unit-1480', 'failed  agent: Issue 1170', 1170, undefined, undefined, -1480, undefined,
       '2026-10-29T09:50:00Z', 'journalctl --user -u u1480.service', ['open', 'log', 'retry', 'dismiss']],
     ['stopped-1158', 'stopped  Issue 1158  (timed out)', 1158, undefined, undefined, undefined, -1465,
       '2026-10-29T09:31:00Z', 'journalctl --user -u u1465.service', ['open', 'log', 'restart', 'close']],
-    ['stopped-1160', 'stopped  Issue 1160  (failed)', 1160, undefined, undefined, undefined, -1470,
+    ['stopped-1160', 'stopped  Issue 1160  (failed)', 1161, 1160, true, undefined, -1470,
       '2026-10-29T09:40:00Z', 'journalctl --user -u u1470.service', ['open', 'log', 'restart', 'close']],
   ])
-  // The failed run on #1160 opens its issue, and Continue on #1158 takes up the timed-out run's session.
-  expect(board.needs[0]?.url?.endsWith('#game:1160')).toBe(true)
-  expect(board.needs[2]?.continues).toBe(true)
+  // #1160's row opens its review, and Continue on #1158 takes up the timed-out run's session.
+  expect(board.needs[2]?.url?.endsWith('#game:1161')).toBe(true)
+  expect(board.needs[1]?.continues).toBe(true)
+})
+
+/** A run on this machine that ended as `status` at 11:00, with the unit its Log names. */
+const endedRun = (id: number, kind: string, target: string, status = 'failed', extra = {}) => ({ id, kind, target,
+  status, unit: `u${id}.service`, started_at: null, ended_at: '2026-10-29T11:00:00Z', ...extra })
+
+test('a failed fix or agent run on a ready review shows on the review\'s one row, which keeps its state and buttons',
+  async () => {
+  const log = '/state/agent-desk/checks/org__game/43.log'
+  const failed = { checks: [{ name: 'test', status: 'failed', attempt: 2, log }] }
+  const host = storeHost(storeOf({
+    issues: [20, 22, 24, 26, 28].map(number => issue(number, 'in-progress')),
+    reviews: [review(21, failed), review(23), review(25, { mergeable: 'CONFLICTING' }), review(27),
+      review(29), review(31, { branch: 'agent/tidy' })],
+    // #25 lost two runs, and its row tells of the newest. #29's agent run was answered.
+    runs: [endedRun(1, 'fix', '21'), endedRun(2, 'agent', '22', 'timed-out'),
+      endedRun(3, 'agent', '24', 'failed', { ended_at: '2026-10-29T09:00:00Z' }),
+      endedRun(4, 'fix', '25', 'timed-out'), endedRun(5, 'agent', '26', 'lost'),
+      endedRun(6, 'agent', '28', 'failed', { answered: true }), endedRun(7, 'agent', 'pr-31')],
+    fixes: [{ pr: 25, verdict: 'auto-fix in 5 min' }],
+  }), argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` ? 'src/map.ts:4: no tiles\n' : ''))
+  const board = await fetchBoard(host, { root: '/x', main: '/x' })
+  expect(board.needs.map(row => [row.key, row.state, row.note, row.actions, row.rerun, row.continues])).toEqual([
+    ['pr-21', 'failing', 'auto-fix failed: test failed: map.ts:4: no tiles', ['open', 'log', 'fix'], undefined,
+      undefined],
+    ['pr-23', 'review', 'agent run timed out', ['open', 'log', 'merge', 'retry'], -2, true],
+    ['pr-25', 'conflicts', 'auto-fix timed out: auto-fix in 5 min', ['open', 'log', 'merge', 'fix'], undefined,
+      undefined],
+    ['pr-27', 'review', 'agent run failed', ['open', 'log', 'merge', 'retry'], -5, undefined],
+    ['pr-29', 'review', undefined, ['open', 'merge'], undefined, undefined],
+    ['pr-31', 'review', 'agent run failed', ['open', 'log', 'merge', 'retry'], -7, undefined],
+  ])
+  expect(board.needs[0]).toMatchObject({ text: 'failing  PR 21  (auto-fix failed: test failed: map.ts:4: no tiles)',
+    number: 21, issue: 20, pr: true, log: 'journalctl --user -u u1.service' })
+  expect(board.needs[0]?.url?.endsWith('#game:21')).toBe(true)
+  expect(board.needs.every(row => row.run === undefined)).toBe(true)
+})
+
+test('a failed fix or agent run on a draft shows on the draft\'s one row, also when no stopped issue stands for it',
+  async () => {
+  const finished = (number: number) => ({ comments: [
+    { body: `An agent started on \`agent/issue-${number}\`.`, createdAt: '2026-10-29T09:00:00Z' },
+    { body: `The agent finished: https://example.test/${number + 1} (draft).`, createdAt: '2026-10-29T10:00:00Z' },
+  ] })
+  const passed = { draft: true, checks: [{ name: 'test', status: 'passed', attempt: 1 }] }
+  const store = storeOf({
+    // #40 and #42 left their drafts finished. #44 left progress, #46 waits in Queued, and #49 is a chore's draft.
+    issues: [issue(40, 'in-progress', finished(40)), issue(42, 'in-progress', finished(42)), issue(44, 'needs-design'),
+      issue(46, 'queued', { position: 1 }), issue(50, 'open')],
+    reviews: [review(41, { draft: true, mergeable: 'CONFLICTING' }), review(43, passed), review(45, { draft: true }),
+      review(47, { draft: true }), review(49, { draft: true, branch: 'agent/chore-tidy' }),
+      review(51, { draft: true })],
+    runs: [endedRun(1, 'fix', '41'), endedRun(2, 'agent', '42'), endedRun(3, 'agent', '44'), endedRun(4, 'agent', '46'),
+      endedRun(5, 'agent', 'pr-49', 'timed-out'), endedRun(6, 'agent', '50', 'failed', { answered: true })],
+  })
+  const board = await fetchBoard(storeHost(store), { root: '/x', main: '/x' })
+  expect(board.needs.map(row => [row.key, row.state, row.note, row.actions, row.rerun])).toEqual([
+    ['draft-41', 'draft', 'auto-fix failed: conflicts with main', ['open', 'log', 'fix'], undefined],
+    ['draft-43', 'draft', 'agent run failed', ['open', 'log', 'undraft', 'retry'], -2],
+    ['draft-45', 'draft', 'agent run failed', ['open', 'log', 'retry'], -3],
+    ['draft-49', 'draft', 'agent run timed out', ['open', 'log', 'retry'], -5],
+  ])
+})
+
+test('a failed run on a review in Merging, Queued, or Working adds no row to Needs You', async () => {
+  const store = storeOf({
+    issues: [60, 62, 64, 66].map(number => issue(number, 'in-progress')),
+    reviews: [review(61), review(63), review(65), review(67, { draft: true })],
+    queue: { queue: [{ pr: 61, note: 'next to merge' }, { pr: 67, note: 'waiting' }], dropped: [], ahead: 0 },
+    asked: [63],
+    runs: [endedRun(1, 'fix', '61'), endedRun(2, 'agent', '60'), endedRun(3, 'fix', '63'), endedRun(4, 'fix', '65'),
+      endedRun(5, 'agent', '64', 'running', { ended_at: null })],
+  })
+  const board = await fetchBoard(storeHost(store), { root: '/x', main: '/x' })
+  expect(board.merging.map(row => row.key)).toEqual(['merging-61', 'merging-67'])
+  expect(board.queued.map(row => row.key)).toEqual(['rerun-pr-63'])
+  expect(board.runners.map(row => [row.key, row.number])).toEqual([['unit-5', 65]])
+  expect(board.needs.map(row => row.key)).toEqual(['stopped-66'])
+})
+
+test('a stopped issue keeps its run\'s Log and Continue after the draft\'s branch moved, and hides a failed fix on it',
+  async () => {
+  const store = storeOf({ issues: [issue(70, 'in-progress')], reviews: [review(71, { draft: true })],
+    runs: [endedRun(1, 'agent', '70', 'timed-out', { answered: true }), endedRun(2, 'fix', '71')] })
+  const board = await fetchBoard(storeHost(store), { root: '/x', main: '/x' })
+  expect(board.needs.map(row => [row.key, row.number, row.issue, row.note, row.actions, row.rerun, row.continues]))
+    .toEqual([['stopped-70', 71, 70, 'timed out', ['open', 'log', 'restart', 'close'], -1, true]])
 })
 
 test('a draft whose checks fail shows its first error and Fix, one whose checks all passed shows Ready, and one '
@@ -730,7 +903,7 @@ test('a draft whose checks fail shows its first error and Fix, one whose checks 
     issues: numbers.map(number => issue(number, 'in-progress', finished(number))),
     reviews: [draft(1960, 'failed'), draft(1962, 'passed'), draft(1964, 'running'), draft(1966, 'queued'),
       draft(1968)],
-  }), argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"`
+  }), argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"`
     ? 'Game/ActionMenuState.cs:54: expected Members, got Everyone\n' : ''))
   const board = await fetchBoard(host, { root: '/x', main: '/x' })
   expect(board.needs.map(row => [row.key, row.state, row.text, row.note, row.actions])).toEqual([
@@ -761,7 +934,7 @@ test('a draft whose agent stopped early shows as a stopped issue with Resume and
   ])
 })
 
-test('a finished draft that conflicts with main shows so and Fix, and one that also fails a check shows its error',
+test('a finished draft that conflicts with its base shows so and Fix, and one that also fails a check shows its error',
   async () => {
   const finished = (number: number) => ({ comments: [
     { body: `An agent started on \`agent/issue-${number}\`.`, createdAt: '2026-11-08T09:00:00Z' },
@@ -775,16 +948,19 @@ test('a finished draft that conflicts with main shows so and Fix, and one that a
     review(1973, { draft: true, mergeable: 'CONFLICTING', checks: [{ name: 'test', status: 'passed', attempt: 1 }] }),
     review(1975, { draft: true, mergeable: 'CONFLICTING',
       checks: [{ name: 'test', status: 'failed', attempt: 1, log }] }),
+    review(1977, { draft: true, mergeable: 'CONFLICTING', base: 'local-desk' }),
   ]
   const host = storeHost(storeOf({
-    issues: [1970, 1972, 1974].map(number => issue(number, 'in-progress', finished(number))), reviews,
-  }), argv => (argv[2] === `exec python3 -B ${FAILURES} log "$1"` ? 'Game/Board.cs:7: expected 3, got 4\n' : ''))
+    issues: [1970, 1972, 1974, 1976].map(number => issue(number, 'in-progress', finished(number))), reviews,
+  }), argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` ? 'Game/Board.cs:7: expected 3, got 4\n' : ''))
   const board = await fetchBoard(host, { root: '/x', main: '/x' })
   expect(board.needs.map(row => [row.key, row.state, row.text, row.note, row.conflicts, row.actions])).toEqual([
     ['draft-1971', 'draft', 'draft  PR 1971  (conflicts with main)', 'conflicts with main', true, ['open', 'fix']],
     ['draft-1973', 'draft', 'draft  PR 1973  (conflicts with main)', 'conflicts with main', true, ['open', 'fix']],
     ['draft-1975', 'draft', 'draft  PR 1975  (test failed: Board.cs:7: expected 3, got 4)',
       'test failed: Board.cs:7: expected 3, got 4', true, ['open', 'fix']],
+    ['draft-1977', 'draft', 'draft  PR 1977  (conflicts with local-desk)', 'conflicts with local-desk', true,
+      ['open', 'fix']],
   ])
 })
 
@@ -806,6 +982,6 @@ test('a store the command can\'t read shows an empty board that says how to see 
   const board = await fetchBoard(host, { root: '/x', main: '/x' })
   expect(board.at).toMatch(/^\d\d:\d\d$/)
   expect(board.needs).toEqual([])
-  expect(board.error).toBe("agent-desk couldn't read the local store; run `agent-desk board` in the project's "
+  expect(board.error).toBe("agent-desk couldn't read the local store. Run `agent-desk board` in the project's "
     + 'checkout to see why.')
 })

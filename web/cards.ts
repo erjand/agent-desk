@@ -1,16 +1,16 @@
 // The web page's cards: one per piece of work, an issue with its PR, runs, and runner, built from the board's rows.
 // The board lists an issue once per section it shows in, and an agent's PR apart from its issue; a card joins them
-// and takes the stage of the section that asks the most of the person.
-import type { Board, Row, RowAction } from '../inbox/types'
+// and takes the stage of the section that asks the most of the person, with Start from any section that offers it.
+import type { Board, MergePlace, Row, RowAction } from '../inbox/types'
+import { ORDER_MOVES } from '../inbox/hooks/moves.ts'
 
 /** Where a card's work stands, from the section that showed it. */
 type Stage = 'needs' | 'merging' | 'design' | 'working' | 'queued' | 'blocked' | 'open' | 'backlog' | 'idea'
   | 'merged'
 
-export type Card = {
+type Card = {
   /**
-   * `<project>:<issue>`, or `<project>:pr-<n>` for a PR without an agent issue, or `<project>:run-<n>` for a failed
-   * run.
+   * `<project>:<issue>`, `<project>:pr-<n>` for a PR without an agent issue, or a project-scoped run ID.
    */
   id: string
   desk: string
@@ -40,6 +40,8 @@ export type Card = {
   /** The row the card's buttons act on, and its actions. */
   key: string
   actions: RowAction[]
+  /** The row Start acts on, when it isn't the card's own. */
+  startKey?: string
   resume?: string
   /** Whether Retry carries on the failed run's own session, which names it Continue. */
   continues?: boolean
@@ -48,10 +50,14 @@ export type Card = {
   run?: number
   /** The waiting run request a Queued card stands for, as a chore's card without an issue or PR does. */
   request?: number
+  /** The desk run a working chore's card stands for, whose agent's session its Agent Log tab shows. */
+  choreRun?: number
   /** Its issue's labels, by name. */
   labels?: string[]
   /** How many sub-issues its issue has, and how many are closed. */
   subs?: { total: number; done: number }
+  /** Where a Merging card's PR stands in the merge queue. */
+  merge?: MergePlace
 }
 
 // The stages by what they ask of the person, first the most: a card in two sections takes the earlier one.
@@ -59,8 +65,9 @@ const ORDER: Stage[] = ['needs', 'merging', 'working', 'queued', 'design', 'bloc
   'merged']
 
 /**
- * A row's card id: its issue's number, its PR's without one, or its run's without either. A failed run keeps a card of
- * its own, so a run that failed after its agent opened a PR leaves the PR's card, and its Merge button, in place.
+ * A row's card id: its issue's number, its PR's without one, or its run's without either. A failed run's own row keeps
+ * a card of its own, apart from its issue's. One that failed on an open review has no such row: the review's row
+ * carries it as its `rerun`.
  */
 function cardId(desk: string, row: Row): string {
   if (row.run !== undefined) {
@@ -78,7 +85,7 @@ function cardOf(desk: string, stage: Stage, row: Row): Card {
     title: row.title ?? row.text, key: row.key, actions: row.actions,
     ...Object.fromEntries(Object.entries({ state: row.state, note: row.note, url: row.url, since: row.since,
       time: row.time, resume: row.resume, log: row.log, run: row.run, continues: row.continues, request: row.request,
-      labels: row.labels, subs: row.subs, stalled: row.stalled, stopAsk: row.stopAsk })
+      labels: row.labels, subs: row.subs, merge: row.merge, stalled: row.stalled, stopAsk: row.stopAsk })
       .filter(([, value]) => value !== undefined)),
   }
 }
@@ -88,7 +95,8 @@ function cardOf(desk: string, stage: Stage, row: Row): Card {
  * as the board lists them. A working card names its runner, and takes a PR or a note another section knows.
  */
 export function cardsOf(desk: string, board: Board): Card[] {
-  const working = board.runners.filter(row => row.number !== undefined && !row.dim && row.state === 'working')
+  const working = board.runners.filter(row => !row.dim && row.state === 'working'
+    && (row.number !== undefined || row.runner === 'chore'))
   const sections: [Stage, Row[]][] = [
     ['needs', [...board.needs].sort((a, b) => stamp(a) - stamp(b))], ['merging', board.merging ?? []],
     ['working', working], ['queued', board.queued],
@@ -103,13 +111,30 @@ export function cardsOf(desk: string, board: Board): Card[] {
       const card = cardOf(desk, stage, row)
       const held = cards.get(card.id)
       if (held === undefined) {
-        cards.set(card.id, stage === 'working' ? { ...card, state: undefined, runner: row.runner } : card)
-      } else if (held.pr === undefined && card.pr !== undefined) {
+        cards.set(card.id, stage === 'working' ? { ...card, state: undefined, runner: row.runner,
+          ...choreRunOf(row) } : card)
+        continue
+      }
+      if (held.pr === undefined && card.pr !== undefined) {
         held.pr = card.pr
+      }
+      // A later row's Start stays on the card, as a merging review's auto-fix that waits for Start in Queued: Start
+      // acts on that row, and the card's other buttons on its own.
+      if (card.actions.includes('start') && !held.actions.includes('start')
+        && held.actions.every(one => ORDER_MOVES.has(one) || card.actions.includes(one))) {
+        held.startKey = card.key
+        held.actions = [...held.actions.filter(one => one === 'open'), 'start',
+          ...held.actions.filter(one => one !== 'open')]
       }
     }
   }
   return [...cards.values()]
+}
+
+/** A working chore row's run, from its key, `unit-<run>`, as inbox/hooks/units.ts writes it. */
+function choreRunOf(row: Row): { choreRun?: number } {
+  const run = row.runner === 'chore' ? /^unit-(\d+)$/.exec(row.key)?.[1] : undefined
+  return run === undefined ? {} : { choreRun: Number(run) }
 }
 
 function stamp(row: Row): number {

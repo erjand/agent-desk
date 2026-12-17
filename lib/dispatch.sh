@@ -6,8 +6,6 @@
 # lib/dispatch.py describes the dispatcher, and `agent-desk request` asks it for a run.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 dispatch_main() {
     lib=$(cd "$(dirname "$0")" && pwd)
     root=$(dirname "$lib")

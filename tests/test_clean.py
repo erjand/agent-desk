@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_work_scripts import LIB, REPO, Desk, git  # noqa: E402
+from test_work_scripts import LIB, REPO, Desk, damage_index, fail_store_read, git  # noqa: E402
 
 SIGNED = "\n\n<sub>Posted by agent-desk</sub>"
 UNIT = "agent-desk-agent-o-r-5-2.service"
@@ -107,6 +107,35 @@ class MergedTest(CleanCase):
         self.assertEqual(self.item(stacked)["status"], "closed")
         self.assertEqual(self.notes(stacked),
                          [("desk", f"Landed on main with #{review}, which holds #{stacked_review}.{SIGNED}")])
+
+    def stack(self):
+        """An issue whose review landed on main, and one whose review merged into that issue's branch before."""
+        issue, stacked = self.issue(), self.issue()
+        self.branch(f"issue-{issue}")
+        self.branch(f"issue-{stacked}", base=f"agent/issue-{issue}")
+        review = self.open_review(f"issue-{issue}")
+        self.land(self.open_review(f"issue-{stacked}", base=f"agent/issue-{issue}"), f"issue-{stacked}",
+                  into=f"agent/issue-{issue}")
+        self.land(review, f"issue-{issue}")
+        return issue, stacked
+
+    def test_issues_whose_state_cannot_be_read_do_not_count_as_closed(self):
+        issue, stacked = self.stack()
+        fail_store_read(self.root / "fakes", "issue view")
+
+        out = self.clean(f"agent/issue-{issue}", merged=True)
+        self.assertIn(f"Closed #{stacked}: ", out)
+        self.assertEqual(self.item(issue)["status"], "closed")
+        self.assertEqual(self.item(stacked)["status"], "closed")
+
+    def test_a_failed_read_of_the_stacked_reviews_fails_the_cleanup(self):
+        issue, stacked = self.stack()
+        fail_store_read(self.root / "fakes", "review list --state merged --base")
+
+        result = self.run_lib("clean.sh", f"agent/issue-{issue}", "true")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("database is locked", result.stderr)
+        self.assertEqual(self.item(stacked)["status"], "in-progress")
 
     def test_a_merge_whose_issue_and_review_the_store_lacks_still_cleans_up(self):
         dest = self.branch("issue-40")
@@ -245,6 +274,27 @@ class TeardownTest(CleanCase):
         self.assertIn(f"Kept {dest}: it has uncommitted changes.", out)
         self.assertFalse((self.root / "torn").exists())
         self.assertTrue((dest / "notes.txt").is_file())
+        self.assertTrue(self.has_local(f"agent/{slug}"))
+
+    def test_a_worktree_whose_changes_git_cant_read_stays_with_its_edit_and_branch(self):
+        self.teardown(f'touch "{self.root}/torn"')
+        slug = f"issue-{self.issue()}"
+        dest = self.branch(slug)
+        self.store.set_state(REPO, self.open_review(slug), "closed", "closed")
+        tracked = dest / "notes.txt"
+        tracked.write_text("saved")
+        git("add", "notes.txt", cwd=dest)
+        git("commit", "-q", "-m", "notes", cwd=dest)
+        tracked.write_text("unsaved")
+        damage_index(dest)
+
+        kept = f"Kept {dest}: git can't read its changes.\nerror: bad signature 0x00000000\nfatal: index file corrupt\n"
+        self.assertIn(kept, self.clean(f"agent/{slug}", merged=False))
+        swept = self.run_lib("sweep.sh")
+        self.assertEqual(swept.returncode, 0, swept.stderr)
+        self.assertIn(kept, swept.stdout)
+        self.assertFalse((self.root / "torn").exists())
+        self.assertEqual(tracked.read_text(), "unsaved")
         self.assertTrue(self.has_local(f"agent/{slug}"))
 
 

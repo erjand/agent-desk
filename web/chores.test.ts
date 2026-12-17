@@ -152,7 +152,7 @@ test('the PR names a rename, and compares the renamed chore\'s schedule with its
   const { title, body } = scheduleText(CONFIG, branch)
   assert.equal(title, 'Change the chore schedule: rename singleshot-untested-one to add-tests, add-tests every 3 days')
   assert.match(body, /- `singleshot-untested-one` renamed to `add-tests`\n- `add-tests`: every 7 days → 3 days\n/)
-  assert.match(body, /`agent-desk chores rename` moved each renamed chore's runs to its new name already\./)
+  assert.match(body, /`agent-desk chores rename` already moved the renamed chores' runs to their new names\./)
   assert.doesNotMatch(scheduleText(CONFIG, editConfig(CONFIG, 'audit', { every: 3 })).body, /renamed/)
 })
 
@@ -356,7 +356,7 @@ test('a change to a chore the config lacks, or one it already has, makes nothing
   const github = fakeStore([])
   try {
     await assert.rejects(changeSchedule(desk, 'nightly', { every: 3 }), /no chore named nightly/)
-    await assert.rejects(changeSchedule(desk, 'audit', { every: 14 }), /audit already runs that way/)
+    await assert.rejects(changeSchedule(desk, 'audit', { every: 14 }), /audit already has that schedule/)
     assert.equal(existsSync(scheduleWorktree(desk.main)), false)
     assert.equal(git(desk.main, 'branch', '--list', SCHEDULE_BRANCH), '')
     assert.ok(!github.ran.some(argv => argv[1] === 'push'))

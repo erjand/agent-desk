@@ -5,12 +5,10 @@
 #   agent-desk chore <skill> forever     run it again each time a run ends, until stopped
 #   agent-desk chore <skill> stop        run it no more after the run going now
 # Each asks the dispatcher for a run with agent-desk request chore <skill>. Each run starts when the one before it
-# ends, as run-chore.sh asks lib/chore_repeat.py, and a failed run stops the queue. Each waits for the memory it needs,
-# as every chore run does.
+# ends, as run-chore.sh asks lib/chore_repeat.py, and a run that doesn't succeed stops the queue. Each waits for the
+# memory it needs, as every chore run does.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 chore_main() {
     skill=${1:?usage: agent-desk chore <skill> [times | forever | stop]}
     times=${2:-1}

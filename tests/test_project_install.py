@@ -123,7 +123,8 @@ class ProjectInstallTest(InstallCase):
         number = self.desk("issue", "create", "--title", "First issue").strip()
         self.assertEqual(number, "1")
         out = self.desk("start", number)
-        worktree = self.root / "project-issue-1"
+        # agent-desk start readies the issue in the first worktree of the project's pool.
+        worktree = self.root / "project-agent-1"
         self.assertIn(f"Working #1 in {worktree}", out)
         branch = subprocess.run(["git", "-C", str(worktree), "branch", "--show-current"], capture_output=True,
                                 text=True, check=True).stdout.strip()
@@ -182,7 +183,8 @@ class LocalProjectInstallTest(InstallCase):
         self.assertEqual(self.desk("issue", "create", "--title", "First issue").strip(), "1")
         self.assertEqual([issue["title"] for issue in self.board()["issues"]], ["First issue"])
         out = self.desk("start", "1")
-        worktree = self.root / "project-issue-1"
+        # agent-desk start readies the issue in the first worktree of the project's pool.
+        worktree = self.root / "project-agent-1"
         self.assertIn(f"Working #1 in {worktree}", out)
         self.assertEqual([issue["status"] for issue in self.board(cwd=worktree)["issues"]], ["in-progress"])
         self.assertEqual(json.loads(self.desk("issue", "view", "1", "--json", "number", cwd=worktree))["number"], 1)

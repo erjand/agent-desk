@@ -1,21 +1,25 @@
 // The selected card's panel, as GitHub shows an issue or a PR: its conversations and comment boxes, its dependencies,
 // a PR's files and checks, and an issue's agent log, with the previews and relations it reads from the server. An
 // issue with a review shows both on one page, the issue's conversation on its Issue tab and the review's on its Review
-// tab, each with its own comment box. app-review.js draws a PR's files, line comments, and buttons.
+// tab, each with its own comment box. app-review.js draws a PR's files, line comments, and buttons, app-checks.js its
+// Checks tab, and app-log.js an issue's Agent Log tab.
 import { html } from './vendor/preact-htm.js'
+import { Checks, followsChecks } from './app-checks.js'
 import { ChoreText } from './app-chore.js'
 import { Body, cleanParts } from './app-decisions.js'
 import { DeleteButton, DeleteDialog } from './app-delete.js'
 import { BodyEdit, commentEdit, EditButton, EditedMark, editing, editingLabels, LabelsButton, LabelsEdit, MarkdownBox,
   TitleEdit } from './app-edit.js'
-import { authorName, Avatar, Chip, clean, Icon, iconOf, Label, labelOf, PostingFooter, Reaction } from './app-parts.js'
+import { editingLinks, LinksButton, LinksEdit } from './app-links.js'
+import { AgentLog, copy } from './app-log.js'
+import { authorName, Avatar, Chip, clean, CloseButton, Confirming, Icon, iconOf, Label, labelOf, PostingFooter,
+  Reaction, timeWorked } from './app-parts.js'
 import { Diffstat, Files, headerReviewButtons, Lines, markFileInView, pressReview, REVIEW_KEYS, reviewAct, ReviewButton,
   reviewButtons, scrollerOf, unsentCount } from './app-review.js'
 import { act, actionLabel, age, closeDetail, deskOf, draw, firstTab, FORWARD, itemHref, KEYS, LABELS, pickDetailTab,
-  post, press, PREVIEW_MS, remember, select, STAGES, toast, ui } from './app-state.js'
+  LOG_MS, post, press, PREVIEW_MS, remember, select, STAGES, toast, ui } from './app-state.js'
+import { clockOf } from './app-usage.js'
 
-// How often a working agent's log is read again while it shows.
-export const LOG_MS = 5_000
 // Each issue's and PR's preview, by `<desk>:<issue|pr>-<number>`: { status, at, data, labels }.
 const previews = new Map()
 // Each issue's parent, sub-issues, blockers, and the issues it blocks, by `<desk>:<number>`: { status, at, data }.
@@ -23,28 +27,24 @@ const relations = new Map()
 // The ticks on each issue's task boxes still being written, by the preview's id, as the promise the last one ends with.
 const ticking = new Map()
 
-function CloseButton() {
-  return html`<button type="button" class="close-detail" title="Close (Esc)" aria-label="Close" onClick=${closeDetail}>
-    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
-      stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button>`
-}
-
 /**
- * An issue's or PR's preview, read when first shown, again once PREVIEW_MS old, and again once `labels`, the card's
- * labels from the board, differ from those it was read with, as after Move to Open takes idea off. While one of its
- * comments sent to the agent waits for the dispatcher's answer, it also reads again once the store moves past the
- * event it was read at, so the comment's 👀 shows at the next state after the answer. Its HTML comes back cleaned.
+ * An issue's or PR's preview, read when first shown, again once `every` old, and again once `labels`, the card's
+ * labels and stage from the board, differ from those it was read with, as after Move to Open takes idea off. While
+ * one of its comments sent to the agent waits for the dispatcher's answer, or it shows needs-design, it also reads
+ * again once the store moves past the event it was read at, so the comment's 👀 shows at the next state after the
+ * answer, and needs-design goes once Designed's command ends. Its HTML comes back cleaned.
  */
-export function preview(kind, desk, number, labels = '') {
+export function preview(kind, desk, number, labels = '', every = PREVIEW_MS) {
   const id = `${desk}:${kind}-${number}`
   const kept = previews.get(id)
   if (kept?.status === 'loading' && kept.labels !== labels) {
     kept.again = true
     kept.labels = labels
   }
-  const answered = kept?.data?.waiting === true && ui.storeEvent > kept.event
+  const moved = ui.storeEvent > kept?.event && (kept.data?.waiting === true
+    || kept.data?.labels?.some(label => label.name === 'needs-design'))
   if (kept === undefined || (kept.status !== 'loading'
-    && (Date.now() - kept.at > PREVIEW_MS || kept.labels !== labels || answered))) {
+    && (Date.now() - kept.at > every || kept.labels !== labels || moved))) {
     const event = ui.storeEvent
     previews.set(id, { status: 'loading', at: Date.now(), data: kept?.data, labels, event })
     void (async () => {
@@ -157,6 +157,16 @@ function reviewNumberOf(card) {
 }
 
 /**
+ * Whether the card's page shows its Checks tab with the open log of a check that still runs, which reads the log and
+ * the review's preview again every LOG_MS, so the check's state flips when it ends.
+ */
+export function followsShownChecks(card) {
+  const number = card ? reviewNumberOf(card) : undefined
+  return ui.detailTab === 'checks' && number !== undefined
+    && followsChecks(previews.get(`${card.desk}:pr-${number}`)?.data)
+}
+
+/**
  * Shows review `number` on an issue's page at its Review tab, or goes back to the one it shows by default when `number`
  * is the review it already shows. With `number` undefined, as when the person picks the issue, it goes back to the
  * default review and shows the Issue tab.
@@ -172,16 +182,17 @@ function pickReview(card, number, shown) {
 
 /**
  * The tabs of a card's page, in order, each as [id, title, count]. A count shows once its preview, `issueData` or `pr`,
- * is read. Dependencies counts open sub-issues and blockers, and shows when `related` has any.
+ * is read. Dependencies counts open sub-issues and blockers, and shows when `related` has any. Agent Log shows for an
+ * issue, and for a working chore's `choreRun`.
  */
-export function tabsOf({ issue, issueData, review, pr, related }) {
+export function tabsOf({ issue, issueData, review, pr, related, choreRun }) {
   return [
     ...(issue !== undefined ? [['issue', 'Issue', issueData?.commentCount]] : []),
     ...(review !== undefined ? [['review', 'Review', pr?.comments.length]] : []),
     ...(related ? [['deps', 'Dependencies', [...related.subs, ...related.blockedBy]
       .filter(one => one.state === 'open').length]] : []),
     ...(pr ? [['files', 'Files Changed', pr.files.length], ['checks', 'Checks', pr.checks.length]] : []),
-    ...(issue !== undefined ? [['log', 'Agent Log', undefined]] : []),
+    ...(issue !== undefined || choreRun !== undefined ? [['log', 'Agent Log', undefined]] : []),
   ]
 }
 
@@ -219,24 +230,45 @@ function relationsOf(desk, number) {
   return relations.get(id)
 }
 
-/** The selected card's buttons, each with its key; one waiting for its confirm shows Confirm and Cancel. */
+/**
+ * Keeps `data`, the relations an edit of issue `number`'s links answered with, and reads each other issue's again,
+ * since the edit changed what its blockers block and what its parents hold.
+ */
+function relinked(desk, number, data) {
+  for (const kept of relations.values()) {
+    kept.at = 0
+  }
+  relations.set(`${desk}:${number}`, { status: 'ready', at: Date.now(), data })
+  draw()
+}
+
+/**
+ * The selected card's buttons, each with its key; one waiting for its confirm stays pressed, with Confirm and Cancel in
+ * a popover under it, and pressing it again cancels.
+ */
 export function Actions({ card }) {
   return card.actions.filter(action => LABELS[action]).map(action => {
     const main = FORWARD.has(action)
     const kind = main ? 'primary' : ['dismiss', 'close', 'cancel', 'stop-command'].includes(action) ? 'danger'
       : undefined
+    const label = actionLabel(card, action)
     if (ui.confirming?.id === card.id && ui.confirming.action === action) {
       // Stop Command asks with the command and how long it has run.
       const ask = action === 'stop-command' && card.stopAsk
-      return html`<span class="confirm" key=${action}>
+      const cancel = () => {
+        ui.confirming = null
+        draw()
+      }
+      return html`<${Confirming} key=${action} button=${html`<button type="button" class=${kind} aria-pressed="true"
+        onClick=${cancel}>${label} <kbd>${KEYS[action]}</kbd></button>`}>
         ${ask ? html`<span class="confirm-ask">${ask}</span>` : null}
         <button type="button" class=${kind} onClick=${() => void act(card, action)}>
-          Confirm ${actionLabel(card, action)} <kbd>${KEYS[action]}</kbd></button>
-        <button type="button" onClick=${() => { ui.confirming = null; draw() }}>Cancel <kbd>Esc</kbd></button>
-      </span>`
+          Confirm ${label} <kbd>${KEYS[action]}</kbd></button>
+        <button type="button" onClick=${cancel}>Cancel <kbd>Esc</kbd></button>
+      <//>`
     }
     return html`<button type="button" key=${action} class=${kind} onClick=${() => press(card, action)}>
-      ${actionLabel(card, action)} <kbd>${KEYS[action]}</kbd></button>`
+      ${label} <kbd>${KEYS[action]}</kbd></button>`
   })
 }
 
@@ -303,7 +335,7 @@ function footOf(send, waiting = 0) {
     ? ` and ${waiting} unsent line comment${waiting === 1 ? '' : 's'}` : ''} to the agent, adding
       ${' '}<code>@agent</code> to the comment.`
     : send === 'idea' ? html`Markdown works here. Send to Agent adds <code>@agent</code> to the comment and asks the
-      agent to discuss this idea; it changes no code.`
+      agent to discuss this idea. The agent doesn't change any code.`
     : send === 'issue' ? html`Markdown works here. Send to Agent sends this text to the agent, adding
       ${' '}<code>@agent</code> to the comment, and asks for a run of this issue.`
     : 'Markdown works here.'
@@ -331,7 +363,7 @@ async function postComment(desk, kind, number, toAgent = false, id = `${desk}:${
       kept.data = { ...kept.data, comments: [...kept.data.comments, cleanComment(sent.comment)],
         ...(kept.data.commentCount === undefined ? {} : { commentCount: kept.data.commentCount + 1 }) }
     }
-    toast(toAgent ? `Sent your comment on #${number} to the agent.` : `Commented on #${number}.`)
+    toast(toAgent ? `Sent your comment on #${number} to the agent.` : `Commented on #${number}.`, 'success')
   }
   draw()
   return sent !== null
@@ -383,6 +415,55 @@ function duplicateCheck(desk, number, text) {
     : { note: `Looking for #${original}…` }
 }
 
+// The name field that the comment box's avatar opens: whether it shows, its text, whether its save is on its way, and
+// whether it takes the cursor at the next draw.
+const nameEdit = { open: false, text: '', saving: false, focus: false }
+
+/** Saves the name field's text as the person's name, closing the field once the server took it. */
+export async function saveName() {
+  nameEdit.saving = true
+  draw()
+  const sent = await post('/api/user-name', { name: nameEdit.text })
+  nameEdit.saving = false
+  if (sent) {
+    nameEdit.open = false
+  }
+  draw()
+}
+
+/** Opens the name field with the name given so far, or closes it. */
+export function toggleName(me) {
+  nameEdit.open = !nameEdit.open
+  nameEdit.text = me.name ?? ''
+  nameEdit.focus = nameEdit.open
+  draw()
+}
+
+/** The person's avatar beside the comment box, a button that opens a field for the name whose letter it shows. */
+function MeButton({ me }) {
+  return html`<span class="me">
+    <button type="button" class="me-button" aria-label="Set your name" data-tip="Set your name"
+      aria-expanded=${String(nameEdit.open)} onClick=${() => toggleName(me)}><${Avatar} person=${me} /></button>
+    ${nameEdit.open ? html`<form class="me-name" onSubmit=${event => { event.preventDefault(); void saveName() }}>
+      <label>Your name <input type="text" maxlength="60" value=${nameEdit.text} disabled=${nameEdit.saving}
+        ref=${field => {
+          if (field && nameEdit.focus) {
+            nameEdit.focus = false
+            queueMicrotask(() => field.focus())
+          }
+        }}
+        onInput=${event => { nameEdit.text = event.target.value }}
+        onKeyDown=${event => {
+          if (event.key === 'Escape') {
+            nameEdit.open = false
+            draw()
+          }
+        }} /></label>
+      <button type="submit" disabled=${nameEdit.saving}>${nameEdit.saving ? 'Saving…' : 'Save'}</button>
+    </form>` : null}
+  </span>`
+}
+
 /**
  * The box under a conversation that comments on it, as GitHub's. Its text stays put while the page redraws and when
  * another card is selected. An issue the board can close, including a queued or waiting one in Queued, also gets a
@@ -403,7 +484,7 @@ export function CommentForm({ desk, kind, number, closable, pr, issue, reload })
   const duplicate = closable && ui.closeReasons.get(id) === 'duplicate'
     ? duplicateCheck(desk, number, ui.duplicateOf.get(id) ?? '') : null
   return html`<div class="timeline-item comment-form">
-    <${Avatar} person=${me ?? { login: 'you' }} />
+    <${MeButton} me=${me ?? { login: 'you' }} />
     <div class="comment">
       <${MarkdownBox} desk=${desk} id=${id} placeholder="Leave a comment" label=${`Comment on #${number}`}
         disabled=${posting}
@@ -474,7 +555,7 @@ function Conversation({ kind, item, desk, closable, hasIssue, agentOn }) {
       run=${one.run} ...${commentEdit(desk, item.number, one, reload)} />`)}
     ${unsent > 0 ? html`<div class="timeline-note muted"><${Icon} name="waiting" tone="attention" />
       <span>${unsent} line comment${unsent === 1 ? '' : 's'} on <button type="button" class="link"
-        onClick=${() => pickDetailTab('files')}>Files Changed</button> wait${unsent === 1 ? 's' : ''} unsent; Send
+        onClick=${() => pickDetailTab('files')}>Files Changed</button> ${unsent === 1 ? "hasn't" : "haven't"} been sent. Send
         to Agent sends ${unsent === 1 ? 'it' : 'them'} with your comment.</span></div>` : null}
     ${box ? html`<${CommentForm} desk=${desk} kind=${kind} number=${item.number}
       closable=${kind === 'issue' ? closable : undefined} pr=${kind === 'pr' ? item : undefined}
@@ -501,108 +582,8 @@ export function answeringOf(kind, item, desk, reload) {
 
 /** What a preview shows while it is read, or when it couldn't be. */
 function Waiting({ kept, what }) {
-  return kept?.status === 'error' ? html`<p class="error">Could not read the ${what}.</p>`
+  return kept?.status === 'error' ? html`<p class="error">Couldn't read the ${what}.</p>`
     : html`<p class="muted">Reading the ${what}…</p>`
-}
-
-function checkTone(check) {
-  return ['success', 'neutral', 'skipped'].includes(check.state) ? 'open'
-    : ['failure', 'error', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(check.state)
-      ? 'danger' : 'attention'
-}
-
-/** A PR's checks, each with how it stands and a link to its run. */
-function Checks({ pr }) {
-  return html`<div class="box">${pr.checks.length === 0 ? html`<div class="empty">No checks ran.</div>`
-    : pr.checks.map(check => html`<div class="box-row" key=${check.name}>
-      <${Icon} name=${checkTone(check) === 'open' ? 'closed' : checkTone(check) === 'danger' ? 'failed' : 'waiting'}
-        tone=${checkTone(check)} /><strong>${check.name}</strong>
-      <span class="muted">${check.state.replace(/_/g, ' ')}</span>
-      ${check.url ? html`<a class="details" href=${check.url} target="_blank" rel="noopener">Details</a>` : null}
-    </div>`)}</div>`
-}
-
-/**
- * The newest agent session's log for an issue: read again every LOG_MS while its agent works, and once a
- * PREVIEW_MS otherwise.
- */
-function logOf(desk, number, live) {
-  const id = `${desk}:${number}`
-  const kept = ui.logs.get(id)
-  const stale = Date.now() - (kept?.at ?? 0) > (live ? LOG_MS : PREVIEW_MS)
-  if (kept === undefined || (kept.status !== 'loading' && stale)) {
-    ui.logs.set(id, { status: 'loading', at: Date.now(), data: kept?.data })
-    void (async () => {
-      try {
-        const res = await fetch(`/api/log?desk=${encodeURIComponent(desk)}&number=${number}`)
-        ui.logs.set(id, res.ok ? { status: 'ready', at: Date.now(), data: await res.json() }
-          : { status: 'none', at: Date.now() })
-      } catch {
-        ui.logs.set(id, { status: 'error', at: Date.now(), data: kept?.data })
-      }
-      draw()
-    })()
-  }
-  return ui.logs.get(id)
-}
-
-async function copy(text) {
-  try {
-    await navigator.clipboard.writeText(text)
-    toast(`Copied: ${text}`)
-  } catch {
-    toast(`Run in a terminal: ${text}`)
-  }
-}
-
-const STAMP = /^(\d\d:\d\d:\d\d) /
-
-/**
- * The agent's log lines joined by newlines, with the `HH:MM:SS` time that leads a line in its own `log-time` span, so
- * the times stand out while the log's text copies as before. Each line whose index `beats` lists, a beat logged while
- * the agent waited on a quiet tool call, goes in a muted `log-beat` span, so the agent's own lines stand out.
- */
-export function logLines(lines, beats = []) {
-  const muted = new Set(beats)
-  return lines.flatMap((line, at) => {
-    const stamp = STAMP.exec(line)
-    const parts = stamp ? [html`<span class="log-time">${stamp[1]}</span>`, line.slice(stamp[1].length)] : [line]
-    const shown = muted.has(at) ? [html`<span class="log-beat">${parts}</span>`] : parts
-    return at ? ['\n', ...shown] : shown
-  })
-}
-
-/**
- * The agent's log for an issue, from the newest Claude Code or Codex session in the issue's
- * worktree on this machine. It follows the newest line while the agent works, until the person scrolls up.
- */
-function AgentLog({ desk, number, live }) {
-  const kept = logOf(desk, number, live)
-  const log = kept.data
-  if (!log) {
-    return kept.status === 'none' ? html`<p class="muted">No agent session has run for #${number} on this machine.</p>`
-      : kept.status === 'error' ? html`<p class="error">Could not read the agent's log.</p>`
-      : html`<p class="muted">Reading the agent's log…</p>`
-  }
-  const worktree = /^[\w./-]+$/.test(log.worktree) ? log.worktree : `'${log.worktree.replaceAll("'", "'\\''")}'`
-  const codex = log.runner === 'codex'
-  const resume = `cd ${worktree} && ${log.resumeCommand ?? `${codex ? 'codex resume' : 'claude --resume'} ${log.session}`}`
-  return html`<div class="box agent-log-box">
-    <div class="box-head static">
-      ${live ? html`<span class="live">Live</span>` : null}
-      <span>${codex ? 'Codex session' : 'Claude Code session'} <code>${log.session.slice(0, 8)}</code></span>
-      <span class="muted">updated ${age(log.at)} ago${log.sessions > 1 ? ` · newest of ${log.sessions} sessions` : ''}
-        </span>
-      <span class="head-actions">
-        <button type="button" class="small" title=${resume} onClick=${() => void copy(resume)}>Copy Take Over Command
-          </button>
-      </span>
-    </div>
-    <pre class="agent-log" onScroll=${event => {
-      const pre = event.currentTarget
-      ui.logStick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24
-    }}>${logLines(log.lines, log.beats)}</pre>
-  </div>`
 }
 
 const PR_STATES = { open: ['Open', 'pr', 'open'], draft: ['Draft', 'pr', 'muted'], merged: ['Merged', 'merged', 'done'],
@@ -640,9 +621,10 @@ export function StatusNote({ card }) {
   ]
 }
 
-/** An ISO stamp as the local date and time, such as Nov 12, 9:41 PM. */
+/** An ISO stamp as the local date and the time on the 24-hour clock, such as Nov 12, 21:41. */
 function stampOf(stamp) {
-  return new Date(stamp).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  const date = new Date(stamp)
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clockOf(date)}`
 }
 
 /**
@@ -665,11 +647,15 @@ export function RunLog({ card, issue }) {
  */
 export function Detail({ card, visible }) {
   const issue = issueOf(card)
-  const issueKept = issue !== undefined ? preview('issue', card.desk, issue, (card.labels ?? []).join(',')) : null
+  const issueKept = issue !== undefined ? preview('issue', card.desk, issue,
+    [card.stage, ...card.labels ?? []].join(',')) : null
   const issueData = issueKept?.data
   const reviewNumber = shownReview(card, issueData)
-  const prKept = reviewNumber !== undefined ? preview('pr', card.desk, reviewNumber) : null
+  const prKept = reviewNumber !== undefined
+    ? preview('pr', card.desk, reviewNumber, '', followsShownChecks(card) ? LOG_MS : PREVIEW_MS) : null
   const pr = prKept?.data
+  // Each draw adds up the review's runs again, so a run still working counts up as new state arrives.
+  const worked = timeWorked(pr?.runs)
   const item = pr ?? issueData
   const number = issue ?? card.pr ?? card.number
   const title = issueData?.title ?? (issue === undefined ? pr?.title : undefined) ?? card.title
@@ -681,7 +667,10 @@ export function Detail({ card, visible }) {
   const related = issue !== undefined ? relationsOf(card.desk, issue).data : undefined
   const hasRelated = related && (related.parent || related.subs.length + related.blockedBy.length
     + related.blocking.length > 0)
-  const tabs = tabsOf({ issue, issueData, review: reviewNumber, pr, related: hasRelated ? related : undefined })
+  // An open issue's blockers and parent change through the Dependencies section's Edit once its relations are read.
+  const linkable = related !== undefined && issueData?.state === 'open'
+  const tabs = tabsOf({ issue, issueData, review: reviewNumber, pr, related: hasRelated ? related : undefined,
+    choreRun: card.choreRun })
   const wanted = ui.detailTab ?? firstTab(card, reviewNumber !== undefined)
   const shown = tabs.some(([id]) => id === wanted) ? wanted : tabs[0]?.[0]
   // The Files Changed tab gives the sidebar's room to the diffs and the folder tree beside them.
@@ -700,8 +689,8 @@ export function Detail({ card, visible }) {
       ${` ${item.commentCount} comment${item.commentCount === 1 ? '' : 's'}`}</span>`
     : card.run !== undefined ? html`<span>An agent-desk run ${card.state === 'timed out'
       ? 'ran past its time limit' : 'failed'}${card.note ? ` in ${card.note}` : ''}.</span>`
-    : html`<span class="muted">${card.chore ? 'A chore.' : card.request !== undefined ? 'A run that waits to start.'
-      : 'Reading…'}</span>`
+    : html`<span class="muted">${card.runner === 'chore' ? 'This chore is running.' : card.chore ? 'A chore.'
+      : card.request !== undefined ? 'This run is waiting to start.' : 'Reading…'}</span>`
   // An issue closed as a duplicate names its original after the line, on the issue's page and beside its review.
   const original = issueData?.state === 'duplicate' ? issueData.duplicateOf : undefined
   const duplicate = original ? html`<span class="duplicate-line">Closed as a duplicate of <a
@@ -724,7 +713,8 @@ export function Detail({ card, visible }) {
             ${number === undefined ? null : html` <span class="muted">#${number}</span>`}</div>
           <div class="sticky-meta">${meta}${duplicate}</div>
         </div>
-        <div class="actions"><${Actions} card=${card} />${reviewActions}<${CloseButton} /></div>
+        <div class="actions"><${Actions} card=${card} />${reviewActions}<${CloseButton} title="Close (Esc)"
+          onClick=${closeDetail} /></div>
       </div>
     </div>
     <div class="gh-header">
@@ -735,7 +725,8 @@ export function Detail({ card, visible }) {
             target="_blank" rel="noopener">#${number}</a>`}
           </h1>`}
         <div class="actions">${target && !titleEditing ? html`<${EditButton} desk=${card.desk} number=${target.number}
-          field="title" />` : null}<${Actions} card=${card} />${reviewActions}<${CloseButton} /></div>
+          field="title" />` : null}<${Actions} card=${card} />${reviewActions}<${CloseButton} title="Close (Esc)"
+          onClick=${closeDetail} /></div>
       </div>
       <div class="gh-meta">${state}${meta}${duplicate}</div>
     </div>
@@ -744,8 +735,8 @@ export function Detail({ card, visible }) {
         ${card.chore ? html`<p>${card.chore.name} runs every ${card.chore.every}. Its last run: ${card.chore.last}.</p>
           <${ChoreText} desk=${card.desk} name=${card.chore.name} />` : null}
         ${card.state === 'timed out' || card.note === 'timed out' ? html`<p>The dispatcher stopped the run at its
-          unit's time limit. Its worktree and any commits it made stay on this machine, and ${card.continues
-            ? 'Continue takes up the same agent session in them' : 'Retry starts a new agent from them'}.</p>` : null}
+          unit's time limit. Its worktree and any commits it made stay on this machine. ${card.continues
+            ? 'Continue picks up the same agent session in them' : 'Retry starts a new agent from them'}.</p>` : null}
         <${RunLog} card=${card} issue=${issue} />
         ${tabs.length > 0 ? html`<nav class=${ui.pinned ? 'tabnav pinned' : 'tabnav'}>${tabs.map(([id, title, count]) =>
           html`<button type="button" key=${id} aria-current=${String(id === shown)}
@@ -754,7 +745,8 @@ export function Detail({ card, visible }) {
           ${pr ? html`<span class="tabnav-extra"><${Lines} additions=${pr.additions} deletions=${pr.deletions} />
             <${Diffstat} additions=${pr.additions} deletions=${pr.deletions} /></span>` : null}
         </nav>` : null}
-        ${shown === 'log' ? html`<${AgentLog} desk=${card.desk} number=${issue} live=${card.stage === 'working'} />`
+        ${shown === 'log' ? html`<${AgentLog} desk=${card.desk} number=${issue} run=${card.choreRun}
+          live=${card.stage === 'working'} />`
           : shown === 'deps' && hasRelated ? html`<${Dependencies} desk=${card.desk} number=${issue}
             related=${related} visible=${visible} />`
           : shown === 'files' && pr ? html`<${Files} pr=${pr} desk=${card.desk}
@@ -775,9 +767,15 @@ export function Detail({ card, visible }) {
           <${StatusNote} card=${card} />
         </${SideSection}>
         ${card.runner ? html`<${SideSection} title="Runner"><div><span class="runner">${card.runner}</span>
-          <span class="muted"> for ${card.time ?? ''}</span></div>${issue !== undefined ? html`<button type="button"
-          class="link" onClick=${() => pickDetailTab('log')}>Agent Log</button>` : null}</${SideSection}>` : null}
-        ${hasRelated ? html`<${SideSection} title="Dependencies"><${DepsSummary} related=${related} />
+          <span class="muted"> for ${card.time ?? ''}</span></div>${tabs.some(([id]) => id === 'log')
+          ? html`<button type="button" class="link" onClick=${() => pickDetailTab('log')}>Agent Log</button>` : null}
+          </${SideSection}>` : null}
+        ${worked ? html`<${SideSection} title="Time Worked"><div>${worked}</div></${SideSection}>` : null}
+        ${hasRelated || linkable ? html`<${SideSection} title="Dependencies" action=${linkable ? html`<${LinksButton}
+          desk=${card.desk} number=${issue} />` : null}>${hasRelated ? html`<${DepsSummary} related=${related} />`
+          : html`<span class="muted">None Yet</span>`}
+          ${linkable && editingLinks(card.desk, issue) ? html`<${LinksEdit} desk=${card.desk} number=${issue}
+            related=${related} saved=${data => relinked(card.desk, issue, data)} />` : null}
           </${SideSection}>` : null}
         <${SideSection} title="Labels" action=${labelled ? html`<${LabelsButton} desk=${card.desk}
           number=${target.number} />` : null}>${labels.length > 0 ? html`<div class="labels">${labels.map(label =>
@@ -935,7 +933,7 @@ function DepRow({ desk, item, path, blocker, visible }) {
         path=${[...path, item.number]} blocker=${isBlocker} visible=${visible} />`)}</ul>`
       : html`<p class="muted dep-note">All closed.</p>`
       : html`<p class=${children?.status === 'error' ? 'error dep-note' : 'muted dep-note'}>${
-        children?.status === 'error' ? 'Could not read it.' : 'Reading…'}</p>` : null}
+        children?.status === 'error' ? 'Couldn\'t read it.' : 'Reading…'}</p>` : null}
   </li>`
 }
 

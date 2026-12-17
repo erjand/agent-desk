@@ -7,7 +7,7 @@ const REFRESH_MS = 60_000
 const TIMEOUT_MS = 10_000
 
 type Window = { usedPercent: number; windowDurationMins: number; resetsAt: number }
-export type CodexUsage = { billing: 'api' | 'unavailable' } | { billing: 'subscription'; windows: Window[] }
+type CodexUsage = { billing: 'api' | 'unavailable' } | { billing: 'subscription'; windows: Window[] }
 
 const unavailable: CodexUsage = { billing: 'unavailable' }
 

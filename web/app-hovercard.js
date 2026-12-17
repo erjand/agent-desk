@@ -86,7 +86,7 @@ function Hovercard({ desk, number, anchor }) {
       ${card.excerpt ? html`<p class="hc-excerpt">${card.excerpt}</p>` : null}
       ${card.labels.length > 0 ? html`<div class="labels">${card.labels.map(label =>
         html`<${Label} key=${label.name} label=${label} />`)}</div>` : null}`
-      : html`<span class="muted">${kept.status === 'error' ? `Could not read #${number}.`
+      : html`<span class="muted">${kept.status === 'error' ? `Couldn't read #${number}.`
         : `Reading #${number}…`}</span>`}
   </div>`
 }

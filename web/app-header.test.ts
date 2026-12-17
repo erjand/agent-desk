@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
-import { gaugeGroups, Header, headerNotices, modeOf, tabMode, tipRoom } from './app-header.js'
+import { gaugeGroups, Header, headerNotices, modeOf, resumeTip, tabMode, tipRoom } from './app-header.js'
 import { Runners } from './app-runners.js'
 import { ui } from './app-state.js'
 
@@ -73,7 +73,7 @@ const title = ["Show what uses the machine's resources"]
 test('with no sidebar, the row draws the gauges, New Issue, History, Runners, Chat, GitHub, and help, none pressed', () => {
   ui.server = { desks: [], gauges }
   assert.deepEqual(row(), { parts: ['gauges', 'New Issue i undefined', 'History h false', 'Runners \\ false',
-    'Chat ` false', 'GitHub g false', '? undefined'],
+    'Chat ` false', 'GitHub g false', 'Server false', '? undefined'],
     gauges: ['RAM 40% | CPU 12%'], title })
 })
 
@@ -81,7 +81,7 @@ test('with History shown, the pill keeps the gauges and History is pressed', () 
   ui.server = { desks: [], gauges }
   ui.side = 'history'
   assert.deepEqual(row(), { parts: ['gauges', 'New Issue i undefined', 'History h true', 'Runners \\ false',
-    'Chat ` false', 'GitHub g false', '? undefined'],
+    'Chat ` false', 'GitHub g false', 'Server false', '? undefined'],
     gauges: ['RAM 40% | CPU 12%'], title })
 })
 
@@ -89,7 +89,7 @@ test("with Runners shown, the pill keeps the gauges in their colors, and the sid
   ui.server = { desks: [], gauges }
   ui.side = 'runners'
   assert.deepEqual(row(), { parts: ['gauges', 'New Issue i undefined', 'History h false', 'Runners \\ true',
-    'Chat ` false', 'GitHub g false', '? undefined'],
+    'Chat ` false', 'GitHub g false', 'Server false', '? undefined'],
     gauges: ['RAM 40% | CPU 12%'], title })
   const colors = find(draw(Header()), 'gauges').flatMap(one => (one.props.children as Drawn[]).flat())
     .filter((one): one is { props: Record<string, unknown> } => typeof one === 'object' && one !== null)
@@ -110,10 +110,10 @@ test("the GitHub button counts the failing rows in the warning tone, whether or 
   ui.server = { desks: [githubDesk('game', ['warning', 'muted']), githubDesk('tools', ['warning'])], gauges }
   const counter = () => find(find(draw(Header()), 'side-row'), 'counter').map(one => [one.props.class,
     squash(textOf(one as Drawn))])
-  assert.deepEqual(row().parts.slice(-2), ['GitHub 2 g false', '? undefined'])
+  assert.deepEqual(row().parts.slice(-3), ['GitHub 2 g false', 'Server false', '? undefined'])
   assert.deepEqual(counter(), [['counter warning', '2']])
   ui.side = 'github'
-  assert.deepEqual(row().parts.slice(-2), ['GitHub 2 g true', '? undefined'])
+  assert.deepEqual(row().parts.slice(-3), ['GitHub 2 g true', 'Server false', '? undefined'])
   assert.deepEqual(counter(), [['counter warning', '2']])
   // A project's tab counts only its own rows.
   ui.tab = 'tools'
@@ -161,7 +161,7 @@ test('the gauges pill is a button that shows the Resources view, pressed while i
 test('the bar draws no pill before the server sends gauges', () => {
   ui.server = { desks: [] }
   assert.deepEqual(row().parts, ['New Issue i undefined', 'History h false', 'Runners \\ false', 'Chat ` false',
-    'GitHub g false', '? undefined'])
+    'GitHub g false', 'Server false', '? undefined'])
 })
 
 test('the restart notice takes a line under the page\'s name, and the Runners sidebar draws none', () => {
@@ -188,6 +188,18 @@ test("a project's mode is its own or the desk's", () => {
   const hold = { state: 'running', projects: { 'me/game': 'manual' } }
   assert.equal(modeOf(hold, { repo: 'me/game' }), 'manual')
   assert.equal(modeOf(hold, { repo: 'me/tools' }), 'running')
+})
+
+test("Resume's tooltip names the mode the projects go back to only while they share one", () => {
+  const two = [{ repo: 'me/game' }, { repo: 'me/tools' }]
+  const held = { state: 'held', before: 'running', projects: {}, beforeProjects: {} }
+  assert.equal(resumeTip(held, two), 'Go back to Auto')
+  assert.equal(resumeTip({ ...held, before: 'manual' }, two), 'Go back to Manual')
+  assert.equal(resumeTip({ ...held, before: 'manual' }, []), 'Go back to Manual')
+  const mixed = { ...held, beforeProjects: { 'me/game': 'manual' } }
+  assert.equal(resumeTip(mixed, two), "Go back to each project's mode before Hold")
+  // A mode set for a project on Hold is the one Resume gives it.
+  assert.equal(resumeTip({ ...mixed, projects: { 'me/game': 'running' } }, two), 'Go back to Auto')
 })
 
 test("a button's tooltip has the room from the button's left edge to the window's right margin", () => {
@@ -227,7 +239,7 @@ test("the restart notice leaves the notices under the bar, and the store's and b
   const desk = { id: 'game', title: 'Game', board: { error: 'The store is locked' } }
   ui.server = { code: 'Restart the web server.', store: 'locked', desks: [desk] }
   assert.deepEqual([...headerNotices([desk])], [
-    ["The store can't be read: locked. Changes show again once it can.", 'error'],
+    ["agent-desk can't read its store: locked. Changes show again once it can.", 'error'],
     ['Game: The store is locked', 'error'],
   ])
   ui.server = { code: 'Restart the web server.', desks: [] }
@@ -307,6 +319,26 @@ test('each mode button names its mode for the CSS, and on All with mixed modes n
     assert.equal(pressed.props['data-mode'], 'held')
   })
 
+/** A stamp for `hours`:`minutes` today in local time, as lib/hold.py writes it, such as `2026-12-09T06:09:00+0100`. */
+function localStamp(hours: number, minutes: number) {
+  const at = new Date(2026, 11, 9, hours, minutes)
+  const offset = -at.getTimezoneOffset()
+  const pad = (number: number) => String(Math.abs(number)).padStart(2, '0')
+  const zone = `${offset < 0 ? '-' : '+'}${pad(Math.trunc(offset / 60))}${pad(offset % 60)}`
+  return `2026-12-09T${pad(hours)}:${pad(minutes)}:00${zone}`
+}
+
+test('the Hold note writes when the desk started holding in 24 hours, as the Updated stamp beside it does', () => {
+  ui.connected = true
+  const note = (since: string) => {
+    ui.server = { desks: [{ id: 'game', repo: 'me/game', title: 'Game', board: { at: '06:09', needs: [] } }],
+      hold: { state: 'held', since, projects: {} } }
+    return squash(textOf(find(draw(Header()), 'hold-state')[0]))
+  }
+  assert.equal(note(localStamp(6, 9)), 'Holding new runs since 06:09')
+  assert.equal(note(localStamp(18, 5)), 'Holding new runs since 18:05')
+})
+
 test('the billing control sits beside the mode buttons and shows the sole account on All and on its project\'s tab',
   () => {
     ui.connected = true
@@ -329,6 +361,26 @@ test('the billing control sits beside the mode buttons and shows the sole accoun
     ui.tab = 'game'
     assert.deepEqual(control(), all)
   })
+
+test('the mode buttons say what each mode does, in every project on All or in the open project', () => {
+  ui.connected = true
+  ui.server = { desks: [{ id: 'game', repo: 'me/game', title: 'Game', board: { at: '12:04', needs: [] } }],
+    hold: { state: 'running', projects: {} } }
+  const tips = () => {
+    const [modes] = find(draw(Header()), 'modes')
+    return (modes.props.children as { props: Record<string, unknown> }[]).flat()
+      .map(button => [button.props['data-tip'], button.props['aria-description']])
+  }
+  ui.tab = 'all'
+  assert.deepEqual(tips().map(([tip]) => tip), [
+    'Start agents, chores, and conflict fixes as runners free up, in every project',
+    'Start agents, fixes, and chores only when you press Start on them in Queued, in every project',
+    'Let running agents and chores finish, but don\'t start new runs, in every project',
+  ])
+  ui.tab = 'game'
+  assert.deepEqual(tips()[0], ['Start agents, chores, and conflict fixes as runners free up, in Game',
+    'Start agents, chores, and conflict fixes as runners free up, in Game'])
+})
 
 test('the bar draws no usage limit before the server says its state', () => {
   ui.server = { desks: [], hold: { state: 'running', projects: {} } }

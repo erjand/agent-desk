@@ -10,7 +10,7 @@ export const STAGES = [
 ]
 export const STAGE_NAMES = Object.fromEntries(STAGES.map(([stage, title]) => [stage, title]))
 export const LABELS = { merge: 'Merge', ready: 'Agent-Ready', start: 'Start', resume: 'Take Over',
-  restart: 'Continue', retry: 'Retry', dismiss: 'Dismiss', fix: 'Fix', close: 'Close', designed: 'Designed',
+  restart: 'Continue', retry: 'Retry', dismiss: 'Dismiss', fix: 'Fix', close: 'Close Issue', designed: 'Designed',
   'to-open': 'Move to Open', 'to-backlog': 'Move to Backlog', unblock: 'Unblock', undraft: 'Ready',
   cancel: 'Cancel Run', up: 'Move Up', down: 'Move Down', top: 'Move to Top', bottom: 'Move to Bottom',
   unpick: 'Unpick', pause: 'Pause', unpause: 'Resume', 'stop-command': 'Stop Command' }
@@ -38,6 +38,8 @@ export const INSTANT = new Set(['resume', 'up', 'down', 'top', 'bottom'])
 export const PROJECT_HUES = 6
 // How long a preview stays fresh before showing its card again reads it anew, as the server keeps it.
 export const PREVIEW_MS = 60_000
+// How often a working agent's log, and the log of a check that runs, is read again while it shows.
+export const LOG_MS = 5_000
 const TOAST_MS = 8_000
 
 function remembered(key, fallback) {
@@ -98,7 +100,7 @@ const KNOWN = remembered('inbox-groups', EARLIER_STAGES)
 const FIRST_FOLDS = startCollapsed(remembered('inbox-collapsed', null), KNOWN)
 
 // Every group the list folds, as ui.collapsed names them: the stages and the Chores box.
-export const GROUPS = [...STAGES.map(([stage]) => stage), 'chores']
+const GROUPS = [...STAGES.map(([stage]) => stage), 'chores']
 
 /** Keeps each tab's folded groups for the next visit. */
 export function rememberFolds() {
@@ -116,6 +118,11 @@ export function foldAll(fold) {
     ui.collapsed.add(stage)
   }
   rememberFolds()
+}
+
+/** Whether the Files Changed diffs start with Wrap Lines on: unless this browser remembers turning it off. */
+export function startsWrapped() {
+  return remembered('diff-wrap', true) !== false
 }
 
 /** Whether the list starts in Detailed: only when this browser remembers choosing it, and in Compact otherwise. */
@@ -168,6 +175,12 @@ export const ui = {
   logStick: true,
   // Each issue's agent log, by `<desk>:<number>`: { status, at, data }.
   logs: new Map(),
+  // The Checks tab's folded logs, by the check's log URL; whether each follows its newest line; and each check's log
+  // as read so far, as { status, at, data, live }, where `data` is its tail as tailOf in app-checks.js cuts it and
+  // `live` says whether the check ran when the read started.
+  checkClosed: new Set(),
+  checkStick: new Map(),
+  checkLogs: new Map(),
   // Whether each PR file's diff shows, by `<desk>:<pr>:<path>`, once the person folded or opened it.
   files: new Map(),
   // The Files Changed tab's folder tree: whether it shows in a wide panel, and in a narrow one, where it starts
@@ -175,6 +188,9 @@ export const ui = {
   // diff is in view, by `<desk>:<pr>:<path>`; and the file last picked in the tree, as { id, scrollTop }, which keeps
   // the mark while the panel or the page stays scrolled to `scrollTop`.
   fileTree: remembered('file-tree-shown', true),
+  // Whether the Files Changed diffs wrap their long lines at the panel's width, which the files bar's Wrap Lines
+  // button switches.
+  diffWrap: startsWrapped(),
   fileTreeNarrow: false,
   treeFolded: new Set(),
   treeFilter: new Map(),
@@ -219,6 +235,10 @@ export const ui = {
   // The Resources view, which app-resources.js shows in the panel in place of the card: whether it shows, its last
   // reading of /api/resources, and why the last read failed, or null.
   resources: { open: false, data: null, error: null },
+  // The Server dialog, which app-server.js shows over the page: whether it's open, the journal's lines it read, the
+  // cursor after the last of them, whether a read has answered, why the last read failed, and the restart under way
+  // as { from, late }, where `from` is when the server it restarts started, or null.
+  webServer: { open: false, lines: [], cursor: null, read: false, error: null, restart: null },
   toasts: [],
   // Whether the next draw scrolls the selected card into view, after a key moved the selection.
   reveal: false,
@@ -252,6 +272,7 @@ export const ui = {
   // The projects whose agent slot change from the Runners sidebar's stepper waits for the server, by id.
   slotsSaving: new Set(),
   issueRunnerSaving: false,
+  issueModelSaving: false,
 }
 // The page remembers the groups it knows, so a group added later starts collapsed once, as FOLDED says.
 remember('inbox-collapsed', [...FIRST_FOLDS])
@@ -271,9 +292,13 @@ export function draw() {
   redraw()
 }
 
+// What the toast for a write the server failed ends with: where the server logs the failure.
+const JOURNAL_HINT = 'See journalctl --user -u agent-desk-web.'
+
 /**
  * Posts to the server and returns its answer, or null after a toast says why it failed. Given `project`, a project's
- * name, the toast gives the server's reason after it.
+ * name, the toast gives the server's reason after it. A failure on the server's side, from 500, ends with where the
+ * server logged it.
  */
 export async function post(path, data, project) {
   try {
@@ -282,25 +307,34 @@ export async function post(path, data, project) {
     const sent = await res.json().catch(() => ({}))
     if (!res.ok) {
       const reason = sent.error ?? `the server refused (${res.status})`
-      toast(project ? `${project}: ${reason}.` : sent.error ? `The server refused: ${reason}.`
-        : `The server refused (${res.status}).`)
+      const said = project ? `${project}: ${reason}.` : sent.error ? `The server refused: ${reason}.`
+        : `The server refused (${res.status}).`
+      toast(res.status >= 500 ? `${said} ${JOURNAL_HINT}` : said, 'error')
       return null
     }
     return sent
   } catch {
-    toast('The agent-desk server is not answering.')
+    toast('The agent-desk server isn\'t answering.', 'error')
     return null
   }
 }
 
-export function toast(text) {
-  const shown = { id: Math.random(), text }
+/**
+ * Shows `text` in a toast for a while. Its `tone`, `'success'`, `'error'`, or `'info'`, colors the toast's left edge.
+ */
+export function toast(text, tone = 'info') {
+  const shown = { id: Math.random(), text, tone }
   ui.toasts = [...ui.toasts, shown]
   draw()
   setTimeout(() => {
     ui.toasts = ui.toasts.filter(one => one !== shown)
     draw()
   }, TOAST_MS)
+}
+
+/** Shows a toast the server sent over the event stream, as a notice when it names no tone. */
+export function toastSent(sent) {
+  toast(sent.text, sent.tone ?? 'info')
 }
 
 /** The time since an ISO stamp, as the pane writes it: minutes under an hour, hours under two days, then days. */
@@ -376,9 +410,10 @@ export function slotRows(slots, rows) {
  * The Runners sidebar's projects for the tab shown, in the page's project order, each whose board read: its slot
  * counts, each with its tone, `full` when every slot of the kind works, `busy` when some do, and `free` when none do;
  * a row per slot; its local sessions, which take no slot; its agent slots for the stepper, as the server reads them,
- * or null from a server that sends none; and its gpu slots the same way, with `busy`, how many of its agent runs work
- * issues labelled `gpu`. The board leaves out a kind with no slots, so a project set to 0 agent slots gets its agent
- * count back here, with the agents still working, and keeps its stepper.
+ * or null from a server that sends none; its gpu slots the same way, with `busy`, how many of its agent runs work
+ * issues labelled `gpu`; and its worktree mode for the switch, the same way, with the mode in `count`. The board leaves
+ * out a kind with no slots, so a project set to 0 agent slots gets its agent count back here, with the agents still
+ * working, and keeps its stepper.
  */
 export function runnerProjects() {
   return shownDesks().filter(desk => desk.board && desk.board.error === null).map(desk => {
@@ -391,7 +426,7 @@ export function runnerProjects() {
     const slots = [...none, ...counted].map(one => ({ ...one, tone: tone(one) }))
     const gpu = desk.gpuSlots ? { ...desk.gpuSlots, busy: rows.filter(row => worksIn('gpu', row)).length } : null
     return { desk: desk.id, slots, rows: slotRows(slots, rows), locals: rows.filter(row => row.runner === 'local'),
-      agents, gpu }
+      agents, gpu, worktree: desk.worktreeMode ?? null }
   })
 }
 
@@ -417,12 +452,22 @@ export function select(id) {
 }
 
 /**
- * The tab a card's page opens on: Review for a card in Needs You or Merging, whose review waits on the person, when
- * the page shows a review, as `reviewed` says, and Issue for any other. A review without an issue has no Issue tab, so
- * its page shows its Review tab, the first it has.
+ * The tab a card's page opens on: Agent Log for a working chore's card; Review, when the page shows a review, as
+ * `reviewed` says, for a card in Needs You or Merging, whose review waits on the person, or for the card `visit` makes
+ * for a review; and Issue for any other. A review without an issue has no Issue tab, so its page shows its Review tab,
+ * the first it has.
  */
 export function firstTab(card, reviewed) {
-  return reviewed && (card.stage === 'needs' || card.stage === 'merging') ? 'review' : 'issue'
+  return card.choreRun !== undefined ? 'log' : reviewed && (card.stage === 'needs' || card.stage === 'merging'
+    || (card.pr !== undefined && card.id === visitId(card.desk, card.pr))) ? 'review' : 'issue'
+}
+
+/**
+ * Whether the page shows card's Agent Log tab while its agent works, which reads the log again every LOG_MS: the tab
+ * the person picked, or a working chore's first tab.
+ */
+export function followsLog(card) {
+  return card?.stage === 'working' && (ui.detailTab ?? firstTab(card, false)) === 'log'
 }
 
 // A link to an item on the page, as review.ts's itemLink writes it: `#<project>:<number>`.
@@ -458,11 +503,18 @@ export function listedCard(desk, number) {
     && (card.number === number || card.pr === number))
 }
 
+/** The id of the card `visit` makes for item `number` of project `desk`, which the list shows no card for. */
+export function visitId(desk, number) {
+  return `${desk}:visit-${number}`
+}
+
 /**
  * Shows an issue or a review in the detail view: its card when the list has one, or else a card of its own, titled
- * from the item's hovercard, which the list doesn't show.
+ * from the item's hovercard, which the list doesn't show. For a review, `issue` names the issue it came from, when the
+ * caller knows it, so the card carries both, as the list's card for an issue's review does, and its page has the
+ * issue's tabs and its Agent Log.
  */
-export async function visit(desk, number) {
+export async function visit(desk, number, issue) {
   const card = listedCard(desk, number)
   if (card) {
     select(card.id)
@@ -476,10 +528,12 @@ export async function visit(desk, number) {
     }
     found = await res.json()
   } catch {
-    toast(`Could not read #${number} in ${desk}.`)
+    toast(`Couldn't read #${number} in ${desk}.`, 'error')
     return
   }
-  ui.visiting = { id: `${desk}:visit-${number}`, desk, number, ...(found.kind === 'pr' ? { pr: number } : {}),
+  const pr = found.kind === 'pr'
+  ui.visiting = { id: visitId(desk, number), desk, number: pr && issue !== undefined ? issue : number,
+    ...(pr ? { pr: number } : {}),
     title: found.title, key: '', actions: [], labels: found.labels.map(label => label.name),
     note: 'Not on the board' }
   select(ui.visiting.id)
@@ -507,13 +561,13 @@ export async function act(card, action) {
   if (action === 'resume') {
     try {
       await navigator.clipboard.writeText(card.resume)
-      toast(`Copied: ${card.resume}`)
+      toast(`Copied: ${card.resume}`, 'info')
     } catch {
-      toast(`Run in a terminal: ${card.resume}`)
+      toast(`Run in a terminal: ${card.resume}`, 'info')
     }
     return
   }
-  await post('/api/act', { desk: card.desk, key: card.key, action })
+  await post('/api/act', { desk: card.desk, key: (action === 'start' && card.startKey) || card.key, action })
 }
 
 /**

@@ -2,6 +2,7 @@
 
 import io
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -32,6 +33,38 @@ class StopTest(DispatchCase):
         self.assertEqual(calls, [["systemctl", "--user", "stop", "--no-block", unit]])
         self.assertEqual((self.status(waiting), self.status(other)), ("cancelled", "running"))
         self.assertEqual(run_control.stop_runs(self.store, "org/other", "agent", "8", run=calls.append), [])
+
+    def test_a_request_the_dispatcher_starts_as_stop_reads_the_runs_never_starts(self):
+        working = self.request("agent", "7")
+        self.dispatcher.tick()
+        unit = self.store.run(working)["unit"]
+        waiting = self.request("agent", "7")
+        started, read = [], self.store.runs
+
+        def start():
+            dispatcher = store.Store(self.folder / "desk.sqlite")
+            try:
+                started.append(dispatcher.run_started(waiting, "agent-desk-race"))
+            finally:
+                dispatcher.close()
+
+        def runs(statuses):
+            # The dispatcher, on its own connection, starts the waiting request right after stop reads the runs.
+            rows = read(statuses)
+            racer = threading.Thread(target=start)
+            racer.start()
+            racer.join(0.5)
+            self.racers.append(racer)
+            return rows
+
+        self.racers, calls = [], []
+        with mock.patch.object(self.store, "runs", runs):
+            self.assertEqual(run_control.stop_runs(self.store, REPO, "agent", "7", run=calls.append), [unit])
+        for racer in self.racers:
+            racer.join()
+        self.assertEqual(started, [False])
+        self.assertEqual((self.status(waiting), self.store.run(waiting)["unit"]), ("cancelled", None))
+        self.assertEqual(calls, [["systemctl", "--user", "stop", "--no-block", unit]])
 
 
 class CancelTest(DispatchCase):
@@ -249,6 +282,96 @@ class LiveRunsTest(DispatchCase):
                          ("agent", "7", True, {"EVENT": "issues"}))
         self.assertEqual([(one["id"], one["status"]) for one in self.store.live_runs(REPO)],
                          [(again, "requested"), (timed, "timed-out")])
+
+
+class ReviewFailureTest(DispatchCase):
+    """A failed run on an open review, until a later run on the review or its issue, or a move of its branch."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = "2026-11-10T09:00:00Z"
+        patch = mock.patch.object(store, "now", lambda: self.clock)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def review(self, branch, **extra):
+        return self.store.create(REPO, "review", f"Review of {branch}", branch=branch, head_sha="a1" * 20, **extra)
+
+    def ended(self, kind, target, status="failed"):
+        run = self.request(kind, str(target))
+        self.store.run_ended(run, status, 1)
+        return run
+
+    def listed(self):
+        """Each ended run the board reads, by id, with whether it was answered."""
+        now = time.mktime(time.strptime("2026-11-10T12:00:00", "%Y-%m-%dT%H:%M:%S"))
+        return {one["id"]: one.get("answered", False) for one in self.store.live_runs(REPO, now=now)
+                if one["status"] not in ("requested", "running")}
+
+    def test_a_later_run_of_either_kind_answers_a_failed_fix(self):
+        issue = self.store.create(REPO, "issue", "Rebuild the fire escape")
+        for draft in (False, True):
+            for kind, target in (("agent", "{issue}"), ("agent", "pr-{review}"), ("fix", "{review}")):
+                with self.subTest(draft=draft, kind=kind, target=target):
+                    review = self.review(f"agent/issue-{issue}", draft=draft)
+                    failed = self.ended("fix", review)
+                    self.assertIs(self.listed().get(failed), False)
+                    later = self.request(kind, target.format(issue=issue, review=review))
+                    self.assertNotIn(failed, self.listed())
+                    self.store.run_ended(later, "succeeded", 0)
+                    self.assertNotIn(failed, self.listed())
+                    self.store.set_state(REPO, review, "closed", "closed")
+
+    def test_a_later_fix_or_agent_run_answers_a_failed_agent_run(self):
+        issue = self.store.create(REPO, "issue", "Rebuild the fire escape")
+        review = self.review(f"agent/issue-{issue}")
+        failed = self.ended("agent", issue, "timed-out")
+        self.assertEqual(self.listed(), {failed: False})
+        # The issue's stopped row still continues the run, so it stays listed, marked.
+        self.store.run_ended(self.request("fix", str(review)), "succeeded", 0)
+        self.assertEqual(self.listed(), {failed: True})
+        # A later run of the same target takes it off the list, as on an issue without a review.
+        self.request("agent", str(issue))
+        self.assertEqual(self.listed(), {})
+
+    def test_an_ignored_run_a_discussion_and_a_run_on_another_review_answer_nothing(self):
+        issue = self.store.create(REPO, "issue", "Rebuild the fire escape")
+        review, other = self.review(f"agent/issue-{issue}"), self.review("agent/tidy")
+        failed, tidied = self.ended("fix", review), self.ended("agent", f"pr-{other}")
+        self.store.run_ended(self.request("agent", str(issue)), "ignored")
+        self.request("agent", f"idea-{issue}")
+        self.request("chore", "audit")
+        self.assertEqual(self.listed(), {failed: False, tidied: False})
+        self.request("fix", str(other))
+        self.assertEqual(self.listed(), {failed: False})
+
+    def test_a_move_of_the_reviews_branch_after_the_run_ended_answers_it(self):
+        issue = self.store.create(REPO, "issue", "Rebuild the fire escape")
+        branch = f"agent/issue-{issue}"
+        review = self.review(branch)
+        self.store.branch_moved(REPO, branch, "a1" * 20, None)
+        self.clock = "2026-11-10T10:00:00Z"
+        self.store.branch_moved(REPO, "agent/tidy", "c3" * 20, None)
+        fix = self.ended("fix", review)
+        self.assertEqual(self.listed(), {fix: False})
+        self.clock = "2026-11-10T10:05:00Z"
+        self.store.branch_moved(REPO, branch, "b2" * 20, "a1" * 20)
+        self.assertEqual(self.listed(), {})
+        agent = self.ended("agent", issue)
+        self.assertEqual(self.listed(), {agent: False})
+        self.clock = "2026-11-10T10:06:00Z"
+        self.store.branch_moved(REPO, branch, "d4" * 20, "b2" * 20)
+        self.assertEqual(self.listed(), {agent: True})
+
+    def test_a_failed_run_on_an_issue_without_an_open_review_stays_until_its_own_target_runs_again(self):
+        issue = self.store.create(REPO, "issue", "Rebuild the fire escape")
+        review = self.review(f"agent/issue-{issue}")
+        self.store.set_state(REPO, review, "closed", "closed")
+        failed = self.ended("agent", issue)
+        self.clock = "2026-11-10T09:30:00Z"
+        self.store.branch_moved(REPO, f"agent/issue-{issue}", "b2" * 20, None)
+        self.request("fix", str(review))
+        self.assertEqual(self.listed(), {failed: False})
 
 
 if __name__ == "__main__":

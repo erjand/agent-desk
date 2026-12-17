@@ -2,19 +2,19 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, Row, RowAction, SectionView } from '../types'
-import { askToFix, cancelRequest, dismissRun, labelBacklog, labelReady, listOrderFailure, listSortFailure, markDesigned,
-  markReady, moveBacklogToOpen, moveIdeaToOpen, moveInListOrder, moveInStartOrder, orderFailure, pauseIssue,
-  queueMerge, queuedName, queuedNote, restartIssue, retryRun, SORT_FAILURE, sortListOrder, sortStartOrder,
-  startChore, startRow, stopCommand, unblockIssue, unpauseIssue, unpickFailure, unpickIssue, unqueueFailure,
-  unqueueIssue } from './actions.ts'
+import { askToFix, cancelRequest, dismissRun, labelBacklog, labelReady, moveFailure, listSortFailure, markDesigned,
+  markReady, moveBacklogToOpen, moveIdeaToOpen, moveBeside, moveInStartOrder, orderFailure, pauseIssue,
+  queueMerge, queuedName, queuedNote, restartIssue, retriedName, retryRun, SORT_FAILURE, sortListOrder,
+  sortStartOrder, startChore, startRow, stopCommand, unblockIssue, unpauseIssue, unpickFailure, unpickIssue,
+  unqueueFailure, unqueueIssue } from './actions.ts'
 import { choreColumns, cite, fetchBoard } from './board.ts'
 import type { Host, Project } from './board.ts'
 import { gaugesOf, loadOf } from './load.ts'
 import { deskFound, deskMissing } from './run.ts'
 import type { CpuTimes } from './load.ts'
-import { announce, listMoveOf, listNumbers, listSection, listSortable, moveInList, moveInOrder, moveToBacklog,
-  moveToFixing, moveToMerging, moveToOpen, moveToQueued, moveToRestarted, moveToRetried, moveToReview, moveToUnpicked,
-  prName, sortable } from './moves.ts'
+import { announce, issueNumber, listMoveOf, listNumbers, listSection, listSortable, moveInList, moveInOrder,
+  moveToBacklog, moveToFixing, moveToMerging, moveToOpen, moveToQueued, moveToRestarted, moveToRetried, moveToReview,
+  moveToUnpicked, prName, sortable } from './moves.ts'
 
 const PANE = 'agent-desk'
 // How often the pane reads the store's newest event id, from the file the store saves it in beside its database: one
@@ -128,7 +128,7 @@ let lastCpu: CpuTimes | null = null
 async function askForReport($: Engine): Promise<void> {
   await $.command.run({ command: 'agent-desk:resource-report',
     args: 'Report what is using this machine\'s memory and CPU, and what could be freed.' })
-  await update($, note, () => 'Asked this session for a resource report; it starts once the session is idle.')
+  await update($, note, () => 'Asked this session for a resource report. It starts when the session is idle.')
 }
 
 /** Samples the machine's load into the header. */
@@ -276,7 +276,7 @@ async function serves($: Engine, url: string): Promise<boolean> {
  * terminal instead, short enough for the header's note.
  */
 function notServing(row: Pick<Row, 'number' | 'pr'>): string {
-  return `The web page isn't running: run agent-desk web on${row.number === undefined ? ''
+  return `The web page isn't running. Run agent-desk web on${row.number === undefined ? ''
     : `, or agent-desk ${row.pr ? 'review' : 'issue'} view ${row.number}`}`
 }
 
@@ -285,6 +285,7 @@ async function act($: Engine, row: Row, action: RowAction, surface: string): Pro
   const here = project()
   // Narrowed by each branch's test, which a command's closure keeps.
   const { number, run: runId } = row
+  const retried = runId ?? row.rerun
   if (CONFIRMS.has(action) && !(await confirmed($, row, action))) {
     // Stop Command's question, the command and how long it has run, shows in the header's note while it waits.
     if (action === 'stop-command') {
@@ -366,11 +367,11 @@ async function act($: Engine, row: Row, action: RowAction, surface: string): Pro
       return
     }
     await update($, board, shown => (shown ? moveInList(shown, row, action) : shown))
-    const done = await command(() => moveInListOrder(hostOf($), here, number, to))
+    const done = await command(() => moveBeside(hostOf($), here, row, to))
     if (!done) {
       await update($, board, () => before)
     }
-    await say(done ? null : listOrderFailure(number))
+    await say(done ? null : moveFailure(row))
     await refresh($)
   } else if ((action === 'up' || action === 'down' || action === 'top' || action === 'bottom') && number) {
     // Moves the issue in Queued at once. The store writes the new start order before the command returns, so the read
@@ -400,14 +401,14 @@ async function act($: Engine, row: Row, action: RowAction, surface: string): Pro
     // in Blocked once the run's unit is gone.
     const issue = row.issue ?? number ?? 0
     const done = await command(() => pauseIssue(hostOf($), here, issue))
-    await say(done ? `Paused #${issue}: it waits on hold until Resume.`
+    await say(done ? `Paused #${issue}. It stays on hold until you press Resume.`
       : `Couldn't pause #${issue}: no agent run works it.`)
     await refresh($)
   } else if (action === 'stop-command' && (row.issue ?? number)) {
     const issue = row.issue ?? number ?? 0
     const done = await command(() => stopCommand(hostOf($), here, issue))
-    await say(done ? `Stopped the command #${issue}'s agent waited on; the agent goes on with its failure.`
-      : `Couldn't stop #${issue}'s command: its run waits on none.`)
+    await say(done ? `Stopped the command #${issue}'s agent was waiting on. The agent sees it fail and keeps going.`
+      : `Couldn't stop #${issue}'s command: its run isn't waiting on one.`)
     await refresh($)
   } else if (action === 'unpause' && number) {
     const done = await command(() => unpauseIssue(hostOf($), here, number))
@@ -465,17 +466,18 @@ async function act($: Engine, row: Row, action: RowAction, surface: string): Pro
     }
     await say(done ? `Marked ${prName(row)} ready for review.` : `Couldn't mark ${prName(row)} ready.`)
     await refresh($)
-  } else if (action === 'retry' && runId !== undefined) {
+  } else if (action === 'retry' && retried !== undefined) {
     // Takes the run out of Needs You at once. The dispatcher's request is in the store before the command returns, so
     // the read after shows the run waiting or working; a rerun the dispatcher refused puts it back.
     await update($, board, shown => (shown ? moveToRetried(shown, row) : shown))
-    const done = await command(() => retryRun(hostOf($), here, runId))
+    const done = await command(() => retryRun(hostOf($), here, retried))
     if (!done) {
       await update($, board, shown => (shown ? { ...shown,
+        queued: shown.queued.filter(one => one.key !== `rerun-pr-${row.number}`),
         needs: shown.needs.some(one => one.key === row.key) ? shown.needs : [row, ...shown.needs] } : shown))
     }
     const verb = row.continues ? ['Continuing', 'continue'] : ['Rerunning', 'rerun']
-    await say(done ? `${verb[0]} ${row.note}: ${row.title}.` : `Couldn't ${verb[1]} ${row.note}: ${row.title}.`)
+    await say(done ? `${verb[0]} ${retriedName(row)}.` : `Couldn't ${verb[1]} ${retriedName(row)}.`)
     await refresh($)
   } else if (action === 'restart' && number) {
     // Moves the issue to Queued at once. The dispatcher's request is in the store before the command returns, so the
@@ -487,7 +489,8 @@ async function act($: Engine, row: Row, action: RowAction, surface: string): Pro
         queued: shown.queued.filter(one => one.key !== `restart-${row.number}`),
         needs: shown.needs.some(one => one.key === row.key) ? shown.needs : [row, ...shown.needs] } : shown))
     }
-    await say(done ? `Continuing #${row.number}'s agent.` : `Couldn't continue #${row.number}'s agent.`)
+    await say(done ? `Continuing #${issueNumber(row)}'s agent.`
+      : `Couldn't continue #${issueNumber(row)}'s agent.`)
     await refresh($)
   } else if (action === 'cancel' && row.request !== undefined) {
     // The dispatcher ends the request in the store before the command returns, so the read after shows it gone.
@@ -545,7 +548,7 @@ async function runChore($: Engine, name: string): Promise<void> {
       ? `${line.slice(0, last)}${'starting now'.padEnd(next - last)}after this run` : line)) }
   })
   const done = await startChore(hostOf($), project(), name)
-  await update($, note, () => (done ? `Started ${name}; it waits for a free slot.` : `Couldn't start ${name}.`))
+  await update($, note, () => (done ? `Queued ${name}. It starts when a chore slot is free.` : `Couldn't start ${name}.`))
   await $.clock.sleep(done ? 5_000 : 0)
   await refresh($)
 }
@@ -573,7 +576,7 @@ async function pageSection($: Engine, title: string, by: number, total: number):
 }
 
 export const LABELS: Record<RowAction, string> = { open: 'Open', log: 'Log', merge: 'Merge', ready: 'Agent-ready',
-  resume: 'Take Over', retry: 'Retry', dismiss: 'Dismiss', fix: 'Fix', close: 'Close', start: 'Start',
+  resume: 'Take Over', retry: 'Retry', dismiss: 'Dismiss', fix: 'Fix', close: 'Close Issue', start: 'Start',
   restart: 'Continue',
   designed: 'Designed', 'to-open': 'Move to Open', 'to-backlog': 'Move to Backlog', unblock: 'Unblock',
   undraft: 'Ready', cancel: 'Cancel run', up: 'Move Up', down: 'Move Down', top: 'Move to Top',
@@ -709,7 +712,7 @@ export const register: Register = on => {
     // and the buttons, flush right. A row's time, how long ago or for how long, sits right-justified before them. The
     // chores' table spans the first two, and its Run buttons sit flush right in the third.
     const rows = shown && !shown.error
-      ? [shown.runners, shown.needs, shown.queued, shown.next, shown.blocked ?? [], shown.design, shown.backlog,
+      ? [shown.runners, shown.needs, shown.merging, shown.queued, shown.next, shown.blocked ?? [], shown.design, shown.backlog,
         shown.ideas, shown.merged].flat() : []
     const numberOf = cite
     // Teal, which no heading or state in the pane takes, and plain issue numbers keep the two kinds apart.

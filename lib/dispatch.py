@@ -46,10 +46,12 @@ checks itself.
 
 The dispatcher reads the store's newest event id every 200 ms. A request passes its gates in this order: the desk's
 mode lets it start, the weekly usage limit and the API budget let it start, its issue isn't on hold, nothing blocks its issue, no other issue holds its issue's
-serial slot, the project has a free slot of its kind in `slots` in its .agent-desk.json, and for an issue labelled
-`benchmark` or `gpu` a free slot of that label, no other run holds its target,
-and lib/memory.py finds the memory spare. Until then it waits, so a held or blocked request never takes a slot, and it
-starts when an event clears the gate. While it waits, its `runs` row records the gate and a short reason, as Wait and
+serial slot, for an agent, chore, or fix run of a project with `worktree.seeds` no sync runs in its main checkout and
+no failed one holds it, as synced decides, the project has a free slot of its kind in `slots` in its .agent-desk.json,
+no interactive session holds the worktree that has its branch checked out and the main checkout doesn't have it, in
+Branch mode the project's one checkout is free, as lib/branch_mode.py decides, and for an issue labelled `benchmark`
+or `gpu` a free slot of that label, no other run holds its target, and lib/memory.py finds the memory spare. Until then
+it waits, so a held or blocked request never takes a slot, and it starts when an event clears the gate. While it waits, its `runs` row records the gate and a short reason, as Wait and
 note describe, which the board shows on its card. On Hold, every request of the project waits, and starts on
 Resume. In Manual, every agent, fix, and chore request waits until Start picks it, by
 its run id, or for a fresh start, a request with EVENT=issues for an issue, by its issue, whatever asked for it: an
@@ -79,7 +81,8 @@ waits on either, the dispatcher moves its issue to `waiting` and says why in a n
 needs-design, which it leaves as they are. A `state-changed`, label, link, or `item-deleted` event, such as a blocker
 closing or a serial holder's run moving its issue out of in-progress, makes it try the waiting requests again, oldest
 request first, except that the merge queue's fixes go first and the follow-ups a comment sent to the agent asked for
-and the requests for in-progress issues next, and fresh starts of queued and waiting issues go in their project's start order, as start_order describes.
+and the requests for in-progress issues next, and the requests whose issues hold a place in their project's start
+order, the fresh starts, the follow-ups on issues, and the discussions of ideas, go in it, as start_order describes.
 On that event, at an agent run's end, and on each reconcile it also asks for a run of each `queued` issue that no run
 was asked for since it last moved to queued, as an `agent-ready` label added from the command line leaves it, and of
 each `waiting` issue that has no request, once nothing blocks it and its serial slot is free, as the wake in
@@ -95,7 +98,7 @@ unit of its own, in a `check` slot. Whenever a review's head or base moves, `git
 still merges with the base.
 
 Comments sent to the agent ask for runs, and an agent/* review that ends starts its cleanup, as lib/dispatch_comments.py
-describes. Each reconcile also starts `agent-desk sweep` for each project not swept in the last hour, as
+describes. At startup it says which projects' seeds cost a full write for each copy, as lib/seeds.py describes. Each reconcile also starts `agent-desk sweep` for each project not swept in the last hour, as
 lib/dispatch_sweep.py describes.
 """
 
@@ -106,6 +109,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import typing
 from pathlib import Path
@@ -113,22 +117,26 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import account  # noqa: E402
+import branch_mode  # noqa: E402
 import budget  # noqa: E402
+import chore_repeat  # noqa: E402
 import hold  # noqa: E402
+import landing  # noqa: E402
 import memory  # noqa: E402
+import seeds  # noqa: E402
 import serial_slots  # noqa: E402
 import store  # noqa: E402
 import usage  # noqa: E402
 from branch_watch import BranchWatch  # noqa: E402
-from config import read as read_config  # noqa: E402
+from config import lookup, read as read_config, run_env  # noqa: E402
 from dispatch_comments import CommentsMixin  # noqa: E402
 from dispatch_sweep import SWEEPS, SweepMixin  # noqa: E402
 from dispatch_wake import WakeMixin  # noqa: E402
 from run_control import cancel_run, chore_runs, pause_issue, stop_runs, unpause_issue, unqueue_issue  # noqa: E402
 from run_stop import StopError, stop_command  # noqa: E402
 from run_end import stopped  # noqa: E402
-from run_units import (CARRIED_ENV, LIB, checkout_of, limit_minutes, quoted, run_env,  # noqa: E402
-                       slots_of, systemd, tmp_folder, unit_command)
+from run_units import (CARRIED_ENV, CHECKOUT_KINDS, LIB, checkout_of, limit_minutes, projects, quoted,  # noqa: E402
+                       slots_of, systemd, tmp_folder, unit_command, worktree_mode)
 from store_runs import labelled  # noqa: E402
 
 KINDS = ("agent", "chore", "fix", "check")
@@ -250,6 +258,20 @@ def memory_kind(request):
     return "discuss" if discusses(request) else request["kind"]
 
 
+def synced(request, checkout, config):
+    """
+    The Wait the main checkout's sync holds a request in, or None. An agent, chore, or fix run of a project with
+    `worktree.seeds` waits while the sync runs and after one that failed, as lib/landing.py's sync_hold tells, since
+    its worktree may copy the seeds from there: a run can't tell before it starts whether the pool hands it a worktree
+    or makes one. A discussion reads main in a worktree without seeds, and a project without seeds copies nothing, so
+    neither waits.
+    """
+    if request["kind"] not in CHECKOUT_KINDS or discusses(request) or not lookup(config, "worktree.seeds"):
+        return None
+    hold = landing.sync_hold(checkout)
+    return Wait("sync", *landing.hold_wait(hold)) if hold else None
+
+
 def unit_name(request):
     """A unit named for the run's kind, project, and target, and its id, so a unit still running its exit handler
     never blocks the next run on the same target."""
@@ -354,8 +376,7 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
                 # Without the list, the run counts as running until the next reconcile can check its unit.
                 self.running[row["id"]] = {**request_from(event), "unit": row["unit"]}
             else:
-                self.say(f"Run {row['id']}'s unit {row['unit']} is gone without recording its end.")
-                self.desk.run_ended(row["id"], "lost")
+                self.lose(row)
         self.reconciled = self.clock()
         self.cleaned_to = self.desk.last_cleanup()
         self.ended = set()
@@ -391,9 +412,17 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
             if request["unit"] in live:
                 continue
             self.running.pop(run)
-            if self.desk.run(run)["status"] == "running":
-                self.say(f"Run {run}'s unit {request['unit']} is gone without recording its end.")
-                self.desk.run_ended(run, "lost")
+            row = self.desk.run(run)
+            if row["status"] == "running":
+                self.lose(row)
+
+    def lose(self, row):
+        """Ends a run whose unit vanished without its exit handler recording the end. A lost chore run ends its
+        chore's queue, as lib/run_end.py does for one that timed out."""
+        self.say(f"Run {row['id']}'s unit {row['unit']} is gone without recording its end.")
+        self.desk.run_ended(row["id"], "lost")
+        if row["kind"] == "chore":
+            chore_repeat.drop(row["project"], row["target"])
 
     def note_shrunk(self):
         """Says once for each run when its memory claim shrinks past its settle time, as lib/memory.py decides."""
@@ -498,11 +527,13 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
         """
         The waiting requests in the order they try to start: the fixes the merge queue waits on first, then the
         follow-ups, as follows_up decides, and the requests for in-progress issues, such as the resume of a run that
-        timed out, then the rest, each oldest first, except that the fresh starts of each project's queued and waiting
-        issues trade places among themselves to follow the project's start order, so a free slot goes to the first
-        issue in it. Every other request keeps its place by request time. Work the person reviewed or an agent started
-        thus finishes before new work starts. A fix or a follow-up stays behind an earlier request that holds its
-        target.
+        timed out, then the rest, each oldest first, except that the requests whose issues hold a place in the
+        project's start order trade places among themselves to follow it, so a free slot goes to the first issue in
+        it. Those are the fresh starts of queued and waiting issues, the follow-ups on issues, and the discussions of
+        ideas, as lib/store.py's _sync_place gives their issues places. A follow-up with a place goes by it, and not
+        ahead with the rest. Every other request keeps its place by request time. Work the person reviewed or an agent
+        started thus finishes before new work starts. A fix or a follow-up stays behind an earlier request that holds
+        its target.
         """
         runs = sorted(self.pending)
         places = {}
@@ -511,9 +542,11 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
 
         def place(run):
             request = self.pending[run]
-            if not labelled(request["kind"], request["target"], request["env"]):
+            target = request["target"]
+            if not (labelled(request["kind"], target, request["env"]) or discusses(request)
+                    or (follows_up(request) and target.isdigit())):
                 return None
-            return places[request["project"]].get(int(request["target"]))
+            return places[request["project"]].get(int(target.removeprefix("idea-")))
 
         for project in places:
             slots = [index for index, run in enumerate(runs)
@@ -526,7 +559,7 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
             if lock_of(request) not in locks:
                 if request["kind"] in memory.PRIORITY_KINDS:
                     fixes.append(run)
-                elif follows_up(request) or self.in_progress(request):
+                elif place(run) is None and (follows_up(request) or self.in_progress(request)):
                     follow_ups.append(run)
             locks.add(lock_of(request))
         first = fixes + follow_ups
@@ -576,7 +609,7 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
         config = read_config(checkout)
         state = self.mode()
         runner = self.agent_runner(request, config, state)
-        wait = self.blocked(request, config, state, runner)
+        wait = self.blocked(request, checkout, config, state, runner)
         if wait is None and first is not None and request["kind"] not in memory.PRIORITY_KINDS:
             wait = Wait("memory", f"merge-queue fix run {first} to start",
                         f"merge-queue fix run {first} waits for memory and starts first")
@@ -607,7 +640,7 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
         if request["kind"] == "check":
             return None
         if mode == "manual" and not picked(request, state):
-            return Wait("mode", "Start", "the desk is in Manual and nobody pressed Start on it; Start runs it")
+            return Wait("mode", "you to press Start", "the desk is in Manual and nobody pressed Start on it; Start runs it")
         return None if runner in ("codex", "local") else self.limited(state)
 
     def limited(self, state):
@@ -656,17 +689,32 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
                 return Wait("serial", f"#{holder}'s serial slot", f"#{holder} holds its serial slot")
         return None
 
-    def blocked(self, request, config, state, runner):
-        """The Wait a request can't start yet in, by the desk's mode, the issues it waits on, its slots, and its target,
-        or None."""
-        wait = self.held(request, runner, state) or self.waits(request)
+    def blocked(self, request, checkout, config, state, runner):
+        """The Wait a request can't start yet in, by the desk's mode, the issues it waits on, the main checkout's sync,
+        its slots, the worktree that has its branch checked out, its project's one checkout in Branch mode, and its
+        target, or None."""
+        wait = self.held(request, runner, state) or self.waits(request) or synced(request, checkout, config)
         if wait:
             return wait
-        slots = slots_of(config, hold.slot_override(state, request["project"]))
+        override = hold.slot_override(state, request["project"])
+        slots = slots_of(config, override)
         same = {run: one for run, one in self.running.items() if one["project"] == request["project"]}
         kind = request["kind"]
         if sum(one["kind"] == kind for one in same.values()) >= slots[kind]:
             return Wait("slot", f"a free {kind} slot", f"its project's {slots[kind]} {kind} slots are busy")
+        branch = branch_mode.branch_of(self.desk, request)
+        taken = branch_mode.taken(checkout, branch)
+        if taken is not None:
+            return Wait("slot", *taken)
+        if kind in CHECKOUT_KINDS and worktree_mode(config, override) == "branch":
+            holder = next((one for one in same.values() if one["kind"] in CHECKOUT_KINDS), None)
+            if holder is not None:
+                unit = holder["unit"].removesuffix(".service")
+                return Wait("slot", f"branch mode: {unit} holds the checkout",
+                            f"its project is in Branch mode and {unit} holds the checkout")
+            why = None if request["target"].startswith("idea-") else branch_mode.refusal(checkout, branch)
+            if why is not None:
+                return Wait("slot", f"branch mode: {why}", f"its project is in Branch mode and {why}")
         if request["benchmark"] and sum(one["benchmark"] for one in same.values()) >= slots["benchmark"]:
             return Wait("slot", "a free benchmark slot", f"its project's {slots['benchmark']} benchmark slots are busy")
         gpu = slots["gpu"]
@@ -755,6 +803,8 @@ class Dispatcher(WakeMixin, SweepMixin, CommentsMixin):
 
     def serve(self):
         self.rebuild()
+        # du takes seconds over a large seed, so the note runs beside the loop.
+        threading.Thread(target=seeds.note, args=(projects(), self.say), daemon=True).start()
         while True:
             try:
                 self.tick()

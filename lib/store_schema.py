@@ -25,8 +25,8 @@ CHECK_ENDINGS = ("passed", "failed", "timed-out", "superseded", "cancelled", "lo
 
 # The gates that hold a requested run or a queued check, in the order the dispatcher tries them: the desk's mode, the
 # weekly usage limit, its issue on hold, an open blocker, another issue's serial slot, a free slot of the run's kind,
-# its target's lock, and spare memory.
-WAIT_GATES = ("mode", "usage", "hold", "blocker", "serial", "slot", "lock", "memory")
+# its target's lock, and spare memory, and for a check, the sync in its project's main checkout.
+WAIT_GATES = ("mode", "usage", "hold", "blocker", "serial", "slot", "lock", "memory", "sync")
 
 # The ends of a check that leave its head unchecked: a newer head took its place, or the project stopped testing.
 UNCHECKED = ("superseded", "cancelled")
@@ -245,6 +245,10 @@ LIST_SCHEMA = 13
 
 class StoreError(Exception):
     """A problem the command line reports in one line, such as an item that doesn't exist."""
+
+
+class MissingItem(StoreError):
+    """The project has no item by the number or branch asked for, as opposed to a read that failed."""
 
 
 def store_time(epoch):

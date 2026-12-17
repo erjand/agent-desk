@@ -143,3 +143,9 @@ test('Compact lays line 2 out as the row itself, and Detailed draws it under the
   assert.match(rules('.item .text'), /text-overflow:\s*ellipsis/)
   assert.doesNotMatch(rules('.list.detailed .item > .text'), /white-space|text-overflow|overflow:/)
 })
+
+test("Detailed's note gives way before its labels on line 2, and Compact's labels give way first", () => {
+  const shrink = (selector: string) => Number(/flex:\s*\S+\s+(\d+)/.exec(rules(selector))![1])
+  assert.ok(shrink('.list.detailed .item .note-cell') > shrink('.list.detailed .item .tags'))
+  assert.ok(shrink('.item .tags') > 1, 'Compact keeps its labels shrinking first')
+})

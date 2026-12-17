@@ -4,16 +4,16 @@
 
 It reports each check as ok, warn, or fail, with a fix under each warning and failure, and exits 1 when any check fails.
 The machine checks cover the commands agent-desk runs, the git identity the agents commit with, cgroup v2, `agent-desk`
-on PATH, the Claude Code plugin and its skills, that the state folder is private to its owner, that nothing is left of
-the GitHub API budget queue, the GitHub response cache, or the failure write-ups' ledger, the local store's database,
-the dispatcher, the backup, chore, and merge timers, the web page's service, the agentdesk.slice file that caps the
-runs' memory, lingering, the account the desk's Claude processes bill, with its API key's file on `api` and a monthly
-API budget that is on, and that the weekly usage limit, while on, reads the plan's usage. Given a project, it also
-checks that its .agent-desk.json parses, warns when it sets no `test` command, and checks that
-~/.config/agent-desk/projects and the store's projects table record its main checkout, and that each of its chores names
-a skill Claude Code finds. For a project whose `host` is `github`, it warns when `gh` can't reach GitHub, which releases
-and `agent-desk import` need, and when GitHub has an open PR from an `agent/*` branch, which the desk never sees. A
-project is a checkout with a .agent-desk.json.
+on PATH, the Claude Code plugin and its skills, that the state folder and the backup repository are private to their
+owner, that nothing is left of the GitHub API budget queue, the GitHub response cache, or the failure write-ups' ledger,
+the local store's database, the dispatcher, the backup, chore, and merge timers, the web page's service, the
+agentdesk.slice file that caps the runs' memory, lingering, the account the desk's Claude processes bill, with its API
+key's file on `api` and a monthly API budget that is on, and that the weekly usage limit, while on, reads the plan's
+usage. Given a project, it also checks that its .agent-desk.json parses, warns when it sets no `test` command, and
+checks that ~/.config/agent-desk/projects and the store's projects table record its main checkout, and that each of its
+chores names a skill Claude Code finds. For a project whose `host` is `github`, it warns when `gh` can't reach GitHub,
+which releases and `agent-desk import` need, and when GitHub has an open PR from an `agent/*` branch, which the desk
+never sees. A project is a checkout with a .agent-desk.json.
 """
 
 import json
@@ -27,8 +27,10 @@ from collections import namedtuple
 from pathlib import Path
 
 import account
+import backup
 import budget
 import chore_skills
+import config as desk_config
 import desk_path
 import run_units
 import hold
@@ -106,7 +108,7 @@ def config_problems(text):
         return ["it isn't a JSON object"]
     problems = []
     if "runners" in config:
-        problems.append("runners is gone, since the dispatcher starts every run: set how many runs of each kind start at "
+        problems.append("runners is gone, since the dispatcher starts runs: set how many runs of each kind start at "
                         "once under slots, and move runners.env to env")
     env = config.get("env")
     if env is not None and (not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values())):
@@ -117,8 +119,17 @@ def config_problems(text):
             problems.append("chores.every must be an object of skill names to days")
         else:
             for skill, days in every.items():
-                if isinstance(days, bool) or not isinstance(days, (int, float)) or days <= 0:
+                if not desk_config.number(days) or days <= 0:
                     problems.append(f"chores.every.{skill} must be a number of days above 0")
+    # The chore timer reads these through bash arithmetic: lib/config.py turns the hours and GB into whole seconds and
+    # KB, and the issue count goes in as it is.
+    for key, unit in (("gapHours", "hours"), ("minFreeGB", "GB")):
+        value = lookup(config, f"chores.{key}")
+        if value is not None and not desk_config.number(value):
+            problems.append(f"chores.{key} must be a number of {unit}, 0 or more")
+    issues = lookup(config, "chores.maxAuditIssues")
+    if issues is not None and (isinstance(issues, bool) or not isinstance(issues, int) or issues < 0):
+        problems.append("chores.maxAuditIssues must be a whole number of issues, 0 or more")
     labels = lookup(config, "chores.issueLabels")
     if labels is not None:
         if not isinstance(labels, dict):
@@ -146,9 +157,19 @@ def config_problems(text):
     minutes = config.get("testMinutes")
     if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0):
         problems.append("testMinutes must be a whole number of minutes above 0")
+    cpus = config.get("checkCPUs")
+    if cpus is not None and (isinstance(cpus, bool) or not isinstance(cpus, int) or cpus <= 0):
+        problems.append("checkCPUs must be a whole number of CPU threads above 0")
+    gb = config.get("checkMemoryGB")
+    if gb is not None and (isinstance(gb, bool) or not isinstance(gb, int) or gb <= 0):
+        problems.append("checkMemoryGB must be a whole number of GB above 0")
     recheck = config.get("testOnBaseMove")
     if recheck is not None and not isinstance(recheck, bool):
         problems.append("testOnBaseMove must be true or false")
+    docs = config.get("docsPaths")
+    if docs is not None and (not isinstance(docs, list) or not all(isinstance(path, str) and path.strip()
+                                                                    for path in docs)):
+        problems.append("docsPaths must be a list of git pathspecs, such as \"*.txt\"")
     limits = config.get("limitMinutes")
     if limits is not None:
         if not isinstance(limits, dict):
@@ -162,7 +183,7 @@ def config_problems(text):
     shrink = lookup(config, "resources.shrinkClaims")
     if shrink is not None and not isinstance(shrink, bool):
         problems.append("resources.shrinkClaims must be true or false")
-    for key in ("worktree.setup", "worktree.teardown"):
+    for key in ("worktree.setup", "worktree.teardown", "worktree.prune", "worktree.recover"):
         value = lookup(config, key)
         if value is not None and not isinstance(value, str):
             problems.append(f'{key} must be a command run with bash -c, or "" for none')
@@ -389,6 +410,19 @@ def check_state(folder):
     return Check("ok", f"the state folder {folder} is private to its owner")
 
 
+def check_backup(folder):
+    """Whether the backup repository, which holds every project's issues, reviews, and comments, is private to its
+    owner."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return Check("ok", f"the backup repository {folder} doesn't exist yet, and the first backup creates it private")
+    mode = folder.stat().st_mode & 0o777
+    if mode & 0o077:
+        return Check("warn", f"the backup repository {folder} has mode {mode:04o}, so other accounts can read every "
+                     "project's issues, reviews, and comments in it", f"chmod 700 {folder}")
+    return Check("ok", f"the backup repository {folder} is private to its owner")
+
+
 def check_leftovers(state, cache):
     """Whether anything is left of what agent-desk wrote while it worked through GitHub, and how to delete it."""
     left = [path for folder, names in ((Path(state), STATE_LEFTOVERS), (Path(cache), CACHE_LEFTOVERS))
@@ -498,7 +532,7 @@ def check_github(repo):
     strays = [pr["number"] for pr in prs if str(pr.get("headRefName", "")).startswith("agent/")]
     if strays:
         names = ", ".join(f"#{number}" for number in strays)
-        checks.append(Check("warn", f"GitHub has open PRs from agent/* branches, which the desk never sees: {names}",
+        checks.append(Check("warn", f"GitHub has open PRs from agent/* branches, which the desk doesn't see: {names}",
                             "open a review with agent-desk review create --branch <branch>, then close the PR on "
                             "GitHub"))
     else:
@@ -510,12 +544,12 @@ def check_test(config_path, config):
     """Warns when the project sets no `test` command, which leaves its reviews without branch checks."""
     command = (config.get("test") or "").strip()
     if command:
-        return Check("ok", f"{config_path} sets test, which each branch check runs: {command}")
+        return Check("ok", f"{config_path} sets test, which the branch check runs: {command}")
     return Check("warn", f"{config_path} sets no test command, so no branch check runs and its reviews merge untested",
                  f'set "test" in {config_path} to the command that tests a branch, such as "just test"')
 
 
-def check_project(root, repo, main, here):
+def check_project(repo, main, here):
     config_path = Path(here, ".agent-desk.json")
     try:
         text = config_path.read_text()
@@ -557,7 +591,7 @@ def check_project(root, repo, main, here):
 
     for skill in lookup(config, "chores.every") or {}:
         if not chore_skills.resolves(skill, main):
-            checks.append(Check("warn", f"Claude Code finds no skill named {skill}, so its chore fails each run",
+            checks.append(Check("warn", f"Claude Code finds no skill named {skill}, so its chore fails",
                                 "install the skill or take it out of chores.every; docs/reference.md's Chores "
                                 "section says where chore skills come from"))
     return checks
@@ -579,7 +613,7 @@ def main(argv):
     root = Path(argv[0]).resolve()
     checkout = argv[3] if len(argv) == 4 else root
     machine = [*check_commands(), check_cgroup(), check_path(root), *check_plugin(root, checkout),
-               check_state(store.STATE), check_leftovers(store.STATE, CACHE), check_store(store.DATABASE),
+               check_state(store.STATE), check_backup(backup.DATA), check_leftovers(store.STATE, CACHE), check_store(store.DATABASE),
                check_account(), check_budget(), check_usage()]
     if shutil.which("systemctl") and shutil.which("loginctl"):
         machine += [*check_services(root), check_slice(), check_linger()]
@@ -588,7 +622,7 @@ def main(argv):
     if len(argv) == 4:
         repo, main_checkout, here = argv[1:]
         if Path(here, ".agent-desk.json").is_file():
-            project = check_project(root, repo, main_checkout, here)
+            project = check_project(repo, main_checkout, here)
             report(f"Project {repo} at {here}", project)
             checks = machine + project
         else:

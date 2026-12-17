@@ -7,15 +7,17 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import budget  # noqa: E402
 import chore_rename  # noqa: E402
 import run_log  # noqa: E402
 import store  # noqa: E402
+from busy_case import hold_write_lock  # noqa: E402
 
 
 class RunLogTest(unittest.TestCase):
@@ -68,6 +70,50 @@ class RunLogTest(unittest.TestCase):
     def test_a_record_without_the_options_leaves_their_fields_out(self):
         self.assertEqual(run_log.options(["opus", "high", "/tmp/s"]), (["opus", "high", "/tmp/s"], None, None))
         self.assertEqual(run_log.options(["--labels", "", "--start", "sideways"]), ([], [], None))
+
+
+class BusyStoreTest(unittest.TestCase):
+    """A record or session write retries while another connection holds the store's write lock."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.desk = store.Store(Path(folder.name) / "desk.sqlite")
+        self.addCleanup(self.desk.close)
+        self.run_id = self.desk.request_run("org/game", "agent", "12")
+        self.stream = Path(folder.name) / "stream.json"
+        self.stream.write_text(json.dumps({"type": "result", "duration_ms": 60000, "num_turns": 3}))
+
+    def main(self, *args):
+        """The command's exit status and what it said on the standard error."""
+        err = io.StringIO()
+        with redirect_stderr(err):
+            status = run_log.main(["run_log.py", *args], {"AGENT_DESK_RUN": str(self.run_id)}, self.desk)
+        return status, err.getvalue()
+
+    def test_a_record_lands_once_the_lock_is_released(self):
+        waits = hold_write_lock(self, self.desk, release_after=3)
+        self.assertEqual(self.main("record", "opus", "high", str(self.stream), "40"), (0, ""))
+        self.assertEqual(waits, [1, 2, 4])
+        self.assertEqual((self.desk.run(self.run_id)["model"], self.desk.run(self.run_id)["review"]), ("opus", 40))
+
+    def test_a_record_that_never_gets_the_lock_says_so_in_one_line_and_exits_1(self):
+        waits = hold_write_lock(self, self.desk)
+        status, err = self.main("record", "opus", "high", str(self.stream), "40")
+        self.assertEqual((status, waits), (1, [1, 2, 4]))
+        self.assertEqual(err, f"agent-desk: Could not record run {self.run_id}'s result: database is locked\n")
+        self.assertIsNone(self.desk.run(self.run_id)["model"])
+
+    def test_a_session_lands_once_the_lock_is_released(self):
+        waits = hold_write_lock(self, self.desk, release_after=1)
+        self.assertEqual(self.main("session", "s-3"), (0, ""))
+        self.assertEqual((waits, self.desk.run(self.run_id)["session"]), ([1], "s-3"))
+
+    def test_a_session_that_never_gets_the_lock_says_so_in_one_line_and_exits_1(self):
+        waits = hold_write_lock(self, self.desk)
+        status, err = self.main("session", "s-3")
+        self.assertEqual((status, waits), (1, [1, 2, 4]))
+        self.assertEqual(err, f"agent-desk: Could not record run {self.run_id}'s session: database is locked\n")
 
 
 class SessionCostTest(unittest.TestCase):

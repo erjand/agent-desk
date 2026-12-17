@@ -6,15 +6,14 @@ import { toggledTask } from './markdown.ts'
 import { bodyVersion, MAX_COMMENT, MAX_TITLE, writeStore } from './review.ts'
 import type { Refusal } from './review.ts'
 import type { Desk } from './state.ts'
-import { storedItem, storedLabels } from './store.ts'
+import { shownLabels, storedItem } from './store.ts'
 import type { StoredItem } from './store.ts'
 
-// The labels the store keeps as an issue's workflow state in place of a label, which the Labels picker never sets or
-// takes off: agent-ready and in-progress, which hand an issue to an agent and mark its run, and the states the card's
-// buttons and runs move it through. A label the store keeps as a state never shows among an item's labels, so the
-// picker could never show it pressed.
+// The labels the store keeps as an issue's workflow state in place of a label, which the Labels picker never sets:
+// agent-ready and in-progress, which hand an issue to an agent and mark its run, and the states the card's buttons and
+// runs move it through. The picker takes off needs-design alone, which shows among the labels of an issue in that
+// state, as shownLabels adds it. The others never show there, so the picker could never show one pressed.
 const STATE_LABELS = new Set(['agent-ready', 'in-progress', 'waiting', 'needs-design', 'on-hold'])
-
 
 /**
  * Ticks or unticks task item `task`, counted from 0, in issue `number`'s description, through the store as `you`, and
@@ -35,7 +34,7 @@ export async function tickTask(desk: Desk, number: number, task: number, checked
 }
 
 /** An issue's or a review's title and description as the store keeps them, with the description's version. */
-export type Source = { number: number; title: string; body: string; version: string }
+type Source = { number: number; title: string; body: string; version: string }
 
 /** Item `number`'s title and Markdown description, which the page's Edit puts in its box; null for no such item. */
 export function sourceOf(desk: Desk, number: number): Source | null {
@@ -64,7 +63,7 @@ export async function editItem(desk: Desk, number: number, sent: { title?: unkno
       return { status: 400, error: 'a title can\'t be empty' }
     }
     if (title.length > MAX_TITLE) {
-      return { status: 400, error: `a title holds at most ${MAX_TITLE} characters` }
+      return { status: 400, error: `a title can be up to ${MAX_TITLE} characters long` }
     }
     const item = editable(desk, number, ['issue', 'review'])
     return 'error' in item ? item : writeEdit(desk, item, { title })
@@ -73,21 +72,22 @@ export async function editItem(desk: Desk, number: number, sent: { title?: unkno
     return { status: 400, error: MALFORMED }
   }
   if (sent.body.length > MAX_COMMENT) {
-    return { status: 400, error: `a description holds at most ${MAX_COMMENT} characters` }
+    return { status: 400, error: `a description can be up to ${MAX_COMMENT} characters long` }
   }
   const item = editable(desk, number, ['issue', 'review'], sent.version)
   return 'error' in item ? item : writeEdit(desk, item, { body: sent.body })
 }
 
 // Why an edit that names none of the things Edit and the Labels picker change, or more than one, does nothing.
-const MALFORMED = 'an edit names a new title, a new description with the version it replaces, or labels to add or'
+const MALFORMED = 'an edit needs a new title, a new description with the version it replaces, or labels to add or'
   + ' remove'
 
 /**
  * Adds the labels `add` names to issue or review `number` and takes off those `remove` names, through the store as
  * `you`, and returns the item's labels after. A label the item carries already, or one it lacks, writes nothing. A
- * label the store keeps as a workflow state, as STATE_LABELS names them, may change the card's group, so the page
- * refuses it, as it does a name plainLabel refuses or a label named both ways.
+ * label the store keeps as a workflow state, as STATE_LABELS names them, hands the issue to an agent or marks its run,
+ * so the page refuses it, as it does a name plainLabel refuses or a label named both ways. Taking needs-design off is
+ * the exception: it moves the issue to Open with the store command the card's Designed runs, and keeps its other labels.
  */
 async function editLabels(desk: Desk, number: number, add: unknown, remove: unknown):
   Promise<{ labels: string[] } | Refusal> {
@@ -98,19 +98,19 @@ async function editLabels(desk: Desk, number: number, add: unknown, remove: unkn
   if (!names.every(plainLabel)) {
     return { status: 400, error: LABEL_RULE }
   }
-  const state = names.find(name => STATE_LABELS.has(name))
+  const state = [...add, ...remove.filter(name => name !== 'needs-design')].find(name => STATE_LABELS.has(name))
   if (state !== undefined) {
-    return { status: 400, error: `the page leaves ${state} to the card's buttons and the agent's runs, since the`
-      + ' store keeps it as the issue\'s state' }
+    return { status: 400, error: `${state} is the issue's state in the store. The card's buttons and the agent's runs`
+      + ' change it' }
   }
   if (add.some(name => remove.includes(name))) {
-    return { status: 400, error: 'a label is added or removed, not both' }
+    return { status: 400, error: "you can't add and remove the same label" }
   }
   const item = editable(desk, number, ['issue', 'review'])
   if ('error' in item) {
     return item
   }
-  const had = new Set(storedLabels(desk.repo, number))
+  const had = new Set(shownLabels(desk.repo, number))
   // `--add-label=` keeps a name that starts with a dash from reading as an option.
   const flags = [...new Set(add as string[])].filter(name => !had.has(name)).map(name => `--add-label=${name}`)
     .concat([...new Set(remove as string[])].filter(name => had.has(name)).map(name => `--remove-label=${name}`))
@@ -118,7 +118,7 @@ async function editLabels(desk: Desk, number: number, add: unknown, remove: unkn
     && await writeStore(desk, [item.kind, 'edit', String(number), '--repo', desk.repo, ...flags], '') === null) {
     return { status: 502, error: 'the store refused the edit' }
   }
-  return { labels: storedLabels(desk.repo, number) }
+  return { labels: shownLabels(desk.repo, number) }
 }
 
 /**

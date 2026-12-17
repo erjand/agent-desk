@@ -28,7 +28,7 @@ export type Row = {
   issue?: number
   /** Whether number is a PR's, which a row without an issue shows as PR <n>. */
   pr?: boolean
-  /** The failed run a row stands for, which Dismiss hides. */
+  /** The failed run a row of its own stands for, which Retry asks for again and Dismiss hides. */
   run?: number
   /**
    * Whether Retry, or a stopped issue's Continue, carries on the failed run's own Claude Code session, as on an agent's
@@ -37,7 +37,7 @@ export type Row = {
   continues?: boolean
   /**
    * A stopped issue's newest failed or cancelled agent run, which Continue reruns; without one, Continue starts a fresh
-   * run.
+   * run. On a review's row, its unanswered failed agent run, which Retry reruns.
    */
   rerun?: number
   /** The waiting run request a Queued row stands for, which Cancel ends. */
@@ -63,6 +63,8 @@ export type Row = {
   state?: string
   /** What `text` adds in parentheses, such as `waiting on #285`, `back to its PR`, or `serial`. */
   note?: string
+  /** Where a Merging row's PR stands in the merge queue, which the web page draws as its place, timer, and progress. */
+  merge?: MergePlace
   /** Whether a draft row's head conflicts with its base, which Fix sends its agent back to resolve. */
   conflicts?: boolean
   /** A busy row's kind of run, such as `agent` or `check`, or `local` for a session on this machine. */
@@ -78,6 +80,20 @@ export type Row = {
    * header's notices, in this tone, and opens nothing; the pane lists it in its section.
    */
   notice?: 'muted' | 'warning'
+}
+
+/** A PR's place in its project's merge queue. */
+export type MergePlace = {
+  /** Its place in the order the queue merges, from 1. */
+  rank: number
+  /** Whether the queue works on it now, alone or in a batch, or it waits its turn. */
+  state: 'merging' | 'waiting'
+  /** When that state began, in ISO 8601. */
+  since?: string
+  /** How far its running check got, from 0 to 1: its share of the tests run, or else of the project's usual time. */
+  progress?: number
+  /** Whether its running check is past the project's usual time. */
+  late?: boolean
 }
 
 /** One chore in agent-desk chores status: its name, days between runs, last run, and when it runs next. */

@@ -3,9 +3,12 @@
 page undoing a failed schedule change. Each runs the script against a real main checkout and a worktree beside it in a
 temporary folder."""
 
+import contextlib
 import json
 import shutil
+import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -14,6 +17,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_work_scripts import SIGNED, UNIT, Desk, git  # noqa: E402
 
 VANISHED = "cp: cannot stat '{0}/gone': No such file or directory"
+HARD_LINK = ("cp: will not create hard link '{0}/debug/incremental/s-2' to directory "
+             "'{0}/debug/deps/libfar.rlib'")
+FULL = "cp: error writing '{0}/app': No space left on device"
+
+# Rewrites a folder as cargo rewrites target/debug/incremental during a build: each session fills a folder named
+# s-<n>-working, renames it to s-<n>, and deletes the session two before it.
+BUILD = """
+import os, shutil, sys
+folder = sys.argv[1]
+n = 0
+while True:
+    n += 1
+    work = f"{folder}/s-{n}-working"
+    os.mkdir(work)
+    for part in range(5):
+        with open(f"{work}/part-{part}.bin", "w") as f:
+            f.write(str(n))
+    os.rename(work, f"{folder}/s-{n}")
+    shutil.rmtree(f"{folder}/s-{n - 2}", ignore_errors=True)
+"""
+
+
+@contextlib.contextmanager
+def building(folder):
+    """
+    Runs a build that renames and deletes folders in `folder` for as long as the block runs. The folder first gets 3000
+    files, which cp walks before the build's folders because they hold lower inode numbers, so every pass of a copy
+    lists folders the build has renamed or deleted by the time cp reaches them.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(3000):
+        (folder / f"old-{n}").write_text("old\n")
+    build = subprocess.Popen([sys.executable, "-c", BUILD, str(folder)])
+    try:
+        # Two sessions stand at any time once the build has made them.
+        deadline = time.monotonic() + 10
+        while len(list(folder.glob("s-*"))) < 2:
+            if build.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError("The build never made its session folders.")
+            time.sleep(0.01)
+        yield
+    finally:
+        build.kill()
+        build.wait()
 
 
 def fake_cp(folder, failures, error=VANISHED, between=""):
@@ -65,41 +112,75 @@ class SeedTest(Desk):
         calls = fake_cp(self.root / "fakes", 1, between=f'echo late >"{self.main}/target/debug/late"')
         done = self.make()
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("Pass 1 of 3 met files gone from", done.stderr)
+        self.assertIn("Pass 1 of 3 met files a build in", done.stderr)
         passes = calls.read_text().splitlines()
         self.assertEqual(len(passes), 2)
         self.assertNotIn("--update", passes[0])
         self.assertIn("--update", passes[1])
+        self.assertTrue(all("--reflink=auto" in one for one in passes))
+        # The copy goes in the log lib/seeds.py counts, once for the copy whatever its passes.
+        [copy] = (self.root / "state" / "agent-desk" / "seed-copies.log").read_text().splitlines()
+        self.assertEqual(copy.split("\t")[1], f"{self.main}/target")
         self.assertEqual((self.dest / "target" / "debug" / "app").read_text(), "built\n")
         self.assertEqual((self.dest / "target" / "debug" / "late").read_text(), "late\n")
         self.assertFalse((self.dest / "target" / "target").exists())
         self.assertTrue((self.dest / "built").exists())
         self.assertFalse(self.failure.exists())
 
-    def test_a_copy_that_meets_vanished_files_on_every_pass_removes_the_worktree_and_its_branch(self):
-        calls = fake_cp(self.root / "fakes", 3)
+    def test_a_copy_that_cp_refuses_to_hard_link_to_a_folder_copies_again(self):
+        # tmpfs never reuses an inode number, so the fake gives cp's error for a new folder that took the inode of a
+        # hard-linked file cp copied before, while the build renames and replaces files between the passes.
+        calls = fake_cp(self.root / "fakes", 1, error=HARD_LINK,
+                        between=f'mv "{self.main}/target/debug/app" "{self.main}/target/debug/old"; '
+                                f'echo rebuilt >"{self.main}/target/debug/app"')
+        done = self.make()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("Pass 1 of 3 met files a build in", done.stderr)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertEqual((self.dest / "target" / "debug" / "app").read_text(), "rebuilt\n")
+        self.assertTrue((self.dest / "built").exists())
+        self.assertFalse(self.failure.exists())
+
+    def test_a_copy_that_a_build_keeps_changing_goes_without_its_files_in_flight_and_the_run_starts(self):
+        issue = self.issue(status="queued")
+        dest = self.worktree(f"issue-{issue}")
+        with building(self.main / "target" / "debug" / "incremental"):
+            done = self.run_lib("work-issue.sh", str(issue), EVENT="issues")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for pass_ in (1, 2):
+            self.assertIn(f"Pass {pass_} of 3 met files a build in {self.main}/target was changing, so it copies "
+                          "again.", done.stderr)
+        self.assertIn("Pass 3 of 3 met files a build in", done.stderr)
+        self.assertIn("so the seed goes without them for the setup to complete.", done.stderr)
+        self.assertEqual((dest / "target" / "debug" / "app").read_text(), "built\n")
+        self.assertEqual((dest / "target" / "debug" / "incremental" / "old-2999").read_text(), "old\n")
+        self.assertTrue((dest / "built").exists())
+        self.assertEqual(self.claude_args()[0], str(dest))
+
+    def test_a_copy_that_fails_for_another_reason_stops_at_the_first_pass_and_removes_the_worktree(self):
+        calls = fake_cp(self.root / "fakes", 3, error=FULL)
         done = self.make()
         self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertEqual(len(calls.read_text().splitlines()), 3)
+        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.assertNotIn("copies again", done.stderr)
         self.assertIn(f"The copy of the seed target failed, so {self.dest} is removed.", done.stderr)
         self.assertFalse(self.dest.exists())
         self.assertNotIn("agent/issue-5", self.branches())
         self.assertFalse((self.root / "setups").exists())
         source = self.main / "target"
         self.assertEqual(self.failure.read_text(), f"the copy of the seed `target` from `{source}` failed: "
-                                                   f"`{VANISHED.format(source)}`\n")
+                                                   f"`{FULL.format(source)}`\n")
         # The next run seeds and sets up again.
         (self.root / "fakes" / "cp").unlink()
         done = self.make()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((self.root / "setups").read_text(), "set up\n")
 
-    def test_a_copy_that_fails_for_another_reason_stops_at_the_first_pass(self):
-        calls = fake_cp(self.root / "fakes", 3, error="cp: error writing '{0}/app': No space left on device")
+    def test_a_pass_with_another_error_beside_the_builds_stops_the_copy(self):
+        calls = fake_cp(self.root / "fakes", 3, error=f"{VANISHED}\n{FULL}")
         done = self.make()
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertEqual(len(calls.read_text().splitlines()), 1)
-        self.assertNotIn("copies again", done.stderr)
         self.assertFalse(self.dest.exists())
 
     def test_a_failed_setup_names_its_command(self):
@@ -112,15 +193,38 @@ class SeedTest(Desk):
         self.assertEqual(self.failure.read_text(), "the worktree setup, `exit 1`, failed\n")
         self.assertFalse(self.dest.exists())
 
+    def test_a_failed_setup_on_a_branch_that_existed_keeps_the_worktree_for_a_run_that_may_go_on(self):
+        config = json.loads((self.main / ".agent-desk.json").read_text())
+        config["worktree"]["setup"] = 'echo "error: cannot find Cell"; seq 1 300; exit 1'
+        (self.main / ".agent-desk.json").write_text(json.dumps(config))
+        output = self.root / "output"
+        may_fail = {"AGENT_DESK_SETUP_FAILURE": str(self.failure), "AGENT_DESK_SETUP_OUTPUT": str(output),
+                    "AGENT_DESK_SETUP_MAY_FAIL": "1"}
+        # A branch the run cuts from its base still goes, since the base doesn't build.
+        done = self.run_lib("worktree.sh", "issue-5", **may_fail)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertFalse(self.dest.exists())
+        self.assertNotIn("agent/issue-5", self.branches())
+        git("branch", "agent/issue-5", "main", cwd=self.main)
+        done = self.run_lib("worktree.sh", "issue-5", **may_fail)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.dest.is_dir())
+        self.assertIn("error: cannot find Cell", done.stdout)
+        self.assertEqual(self.failure.read_text(), 'the worktree setup, `echo "error: cannot find Cell"; seq 1 300; '
+                                                   'exit 1`, failed\n')
+        # The output file keeps the last 200 lines.
+        lines = output.read_text().splitlines()
+        self.assertEqual((len(lines), lines[0], lines[-1]), (200, "101", "300"))
+
     def test_the_run_comments_the_step_that_failed(self):
-        fake_cp(self.root / "fakes", 3)
+        fake_cp(self.root / "fakes", 3, error=FULL)
         issue = self.issue(status="queued")
         done = self.run_lib("work-issue.sh", str(issue), EVENT="issues")
         self.assertEqual(done.returncode, 1, done.stderr)
         source = self.main / "target"
         self.assertEqual(self.notes(issue)[-1], (
             "desk", f"The agent didn't start: the copy of the seed `target` from `{source}` failed: "
-                    f"`{VANISHED.format(source)}` (log: `journalctl --user -u {UNIT}`).{SIGNED}"))
+                    f"`{FULL.format(source)}` (log: `journalctl --user -u {UNIT}`).{SIGNED}"))
         self.assertEqual(self.item(issue)["status"], "open")
         self.assertFalse(self.worktree(f"issue-{issue}").exists())
         self.assertEqual(self.claude_args(), [])

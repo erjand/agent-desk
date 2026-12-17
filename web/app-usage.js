@@ -1,5 +1,5 @@
-// The header shows billing for the selected issue runners. The popover sets the runner and the machine's Claude
-// account, weekly limit, API key, and monthly budget.
+// The header shows billing for the selected issue runners. The popover sets the runner, the Claude model, and the
+// machine's Claude account, weekly limit, API key, and monthly budget.
 import { html } from './vendor/preact-htm.js'
 import { draw, post, shownDesks, ui } from './app-state.js'
 
@@ -9,8 +9,8 @@ const DEFAULT_BUDGET = 200
 
 // What the popover says at or over the limit and the budget.
 const HELD = 'New agent, chore, and fix runs wait until usage falls under the limit.'
-const BUDGET_HELD = 'New agent, chore, and fix runs and the Chat\'s turns wait until the month turns or the budget '
-  + 'rises.'
+const BUDGET_HELD = 'New agent, chore, and fix runs and the Chat\'s replies wait until next month or until you raise '
+  + 'the budget.'
 
 // The popover's state when it opens or closes: the percentage and the dollars typed and not yet saved, or null, why it
 // refused them, the switch or the clear waiting for its confirm, whether the key field shows, and why the server
@@ -20,13 +20,16 @@ const CLOSED = { open: false, draft: null, error: null, budgetDraft: null, budge
 
 // What each confirm asks, and its button.
 const CONFIRMS = {
-  api: ['Bill the API key from the next run on? Runs at work keep the account they started on.', 'Switch to API'],
-  subscription: ['Bill the Claude subscription from the next run on? Runs at work keep the account they started on.',
+  api: ['Bill the API key starting with the next run? Running runs keep the account they started on.', 'Switch to API'],
+  subscription: ['Bill the Claude subscription starting with the next run? Running runs keep the account they started on.',
     'Switch to Subscription'],
-  clear: ['Remove the API key? On API, the desk moves back to the subscription.', 'Clear Key'],
+  clear: ['Remove the API key? If the desk bills the API, it switches back to the subscription.', 'Clear Key'],
 }
 
 const two = number => String(number).padStart(2, '0')
+
+/** A date's local time of day in 24 hours, such as `06:09`, the way the header's Updated stamp writes it. */
+export const clockOf = date => `${two(date.getHours())}:${two(date.getMinutes())}`
 
 /** A time in the coming week, in local time, such as `Wed 04:00`, as lib/usage.py writes it; null for no time. */
 export function weekAt(at) {
@@ -34,7 +37,7 @@ export function weekAt(at) {
   if (Number.isNaN(date.getTime())) {
     return null
   }
-  return `${date.toLocaleDateString('en-US', { weekday: 'short' })} ${two(date.getHours())}:${two(date.getMinutes())}`
+  return `${date.toLocaleDateString('en-US', { weekday: 'short' })} ${clockOf(date)}`
 }
 
 /** A reading as a whole percentage, rounded down as lib/usage.py shows it, so one under the limit never reads at it. */
@@ -71,11 +74,11 @@ export function apiView(account) {
   const text = `${headerDollars(account.spent, true)}${budget ? ` / ${headerDollars(budget.dollars)}` : ''}`
   const spend = `The API key's spend is ${dollars(account.spent)} this month`
   if (!budget) {
-    return { text, tone: 'under', tip: `${spend}; the API budget is off` }
+    return { text, tone: 'under', tip: `${spend}. The API budget is off` }
   }
   if (account.held) {
-    return { text, tone: 'over', tip: `${spend}, at the ${dollars(budget.dollars)} budget, so new agent, chore, and `
-      + 'fix runs and the Chat\'s turns wait' }
+    return { text, tone: 'over', tip: `${spend}, at the ${dollars(budget.dollars)} budget. New agent, chore, and `
+      + 'fix runs and the Chat\'s replies wait' }
   }
   return { text, tone: 'under', tip: `${spend}, under the ${dollars(budget.dollars)} budget` }
 }
@@ -86,7 +89,7 @@ export function readingLine(usage) {
     return 'Weekly usage unavailable.'
   }
   const resets = usage.resetsAt ? weekAt(usage.resetsAt) : null
-  return `Last read ${shown(usage.percent)} at ${weekAt(usage.readAt * 1000)}${resets ? `; the week resets ${resets}`
+  return `Last read ${shown(usage.percent)} at ${weekAt(usage.readAt * 1000)}${resets ? `. The week resets ${resets}`
     : ''}.`
 }
 
@@ -198,7 +201,7 @@ async function confirmed(asked) {
 }
 
 /** Asks to confirm a switch to `account`, or the key's clear, in the popover; asking the same again takes it back. */
-export function askConfirm(asked) {
+function askConfirm(asked) {
   ui.usage.confirm = ui.usage.confirm === asked ? null : asked
   draw()
   keepFocus()
@@ -335,7 +338,7 @@ function Confirm({ asked }) {
  * The account's part of the popover: the Subscription or API choice, which asks to confirm a switch, and the key's
  * row, with Set Key's password field and Clear Key, which asks to confirm too. API waits for a key.
  */
-export function AccountPart({ account }) {
+function AccountPart({ account }) {
   const used = inUse(account)
   const confirm = ui.usage.confirm
   const choice = (name, label) => html`<button type="button" aria-pressed=${String(used === name)}
@@ -343,7 +346,7 @@ export function AccountPart({ account }) {
     aria-describedby=${name === 'api' && !account.key.set ? 'account-no-key' : undefined}
     onClick=${() => used !== name && askConfirm(name)}>${label}</button>`
   return html`<div class="account-part">
-    <div class="account-choice" role="group" aria-label="The account Claude runs and Chat bill">
+    <div class="account-choice" role="group" aria-label="The account that Claude runs and the Chat bill">
       <span>Bill</span>${choice('subscription', 'Subscription')}${choice('api', 'API')}
     </div>
     ${account.key.set ? null : html`<p id="account-no-key" class="muted">Set a key first to bill the API.</p>`}
@@ -378,7 +381,7 @@ export function AccountPart({ account }) {
 }
 
 /** The budget's part of the popover: its switch, its dollars, which wait while it is off, and the month's spend. */
-export function BudgetPart({ account }) {
+function BudgetPart({ account }) {
   const budget = account.budget
   const draft = ui.usage.budgetDraft ?? String(budget?.dollars ?? DEFAULT_BUDGET)
   const error = ui.usage.budgetError
@@ -420,50 +423,102 @@ function LimitPart({ usage, used, showReading }) {
     ${error === null ? null : html`<p id="usage-error" class="usage-error" role="alert">${error}</p>`}
     ${showReading && used ? html`<p class="muted">${readingLine(usage)}${usage.on && usage.problem !== null
       ? ` New runs start while usage is unavailable (${usage.problem}).` : ''}</p>` : null}
-    ${usage.on && !used ? html`<p class="muted">The desk bills the API key, so the limit holds no runs.</p>` : null}
+    ${usage.on && !used ? html`<p class="muted">The desk bills the API key, so the limit doesn't hold any runs.</p>` : null}
     ${used && overLimit(usage) ? html`<p class="usage-held">${HELD}</p>` : null}
   </div>`
 }
 
 const RUNNER_NAMES = { claude: 'Claude Code', codex: 'Codex', local: 'Local' }
 
-async function saveIssueRunner(project, choice) {
-  if (ui.issueRunnerSaving) {
+// The Claude Code aliases the model dropdown passes to `claude --model`, by the name each option shows.
+const MODEL_NAMES = { fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' }
+
+/**
+ * Posts a dropdown's choice for one project, or every served project on All, while `flag` in ui marks it saving, so a
+ * second change waits for the first.
+ */
+async function saveChoice(flag, path, field, project, choice) {
+  if (ui[flag]) {
     return
   }
-  ui.issueRunnerSaving = true
+  ui[flag] = true
   draw()
   const target = project ? { desk: project.id } : { all: true }
-  await post('/api/issue-runner', { ...target, runner: choice }, project?.title)
-  ui.issueRunnerSaving = false
+  await post(path, { ...target, [field]: choice }, project?.title)
+  ui[flag] = false
   draw()
+}
+
+/**
+ * The select's change handler: it puts the shown value back until the server's state arrives, and saves a choice of
+ * `names` or the default that differs from `current`.
+ */
+function onChoice(current, names, save) {
+  return event => {
+    const choice = event.currentTarget.value
+    event.currentTarget.value = current
+    if (choice !== current && (choice === 'default' || Object.hasOwn(names, choice))) {
+      return save(choice)
+    }
+  }
+}
+
+/** The value a dropdown shows: `mixed` when the projects' saved overrides differ, else the override or `default`. */
+function shownChoice(projects, overrideOf) {
+  const override = overrideOf(projects[0])
+  return projects.some(desk => overrideOf(desk) !== override) ? 'mixed' : override ?? 'default'
 }
 
 function IssueRunnerPart({ projects }) {
   const project = ui.tab === 'all' ? null : projects[0]
-  const override = projects[0].issueRunner.override
-  const mixed = projects.some(desk => desk.issueRunner.override !== override)
-  const current = mixed ? 'mixed' : override ?? 'default'
+  const current = shownChoice(projects, desk => desk.issueRunner.override)
   const fallback = RUNNER_NAMES[project?.issueRunner.config] ?? 'invalid setting'
+  // The model dropdown shows while a shown project runs on Claude Code; on All it sets every project, as the runner's.
+  const claude = projects.some(desk => desk.issueRunner.effective === 'claude')
   return html`<div class="issue-runner">
     <label>${project?.title ?? 'Runner for all projects'}
       <select id="issue-runner" aria-label=${`Agent runner for ${project?.title ?? 'all projects'}`}
         value=${current} aria-disabled=${ui.issueRunnerSaving ? 'true' : undefined}
-        onChange=${event => {
-          const choice = event.currentTarget.value
-          event.currentTarget.value = current
-          if (choice !== current && (choice === 'default' || Object.hasOwn(RUNNER_NAMES, choice))) {
-            return saveIssueRunner(project, choice)
-          }
-        }}>
-        ${mixed ? html`<option value="mixed" disabled>Mixed settings</option>` : null}
+        onChange=${onChoice(current, RUNNER_NAMES,
+          choice => saveChoice('issueRunnerSaving', '/api/issue-runner', 'runner', project, choice))}>
+        ${current === 'mixed' ? html`<option value="mixed" disabled>Mixed settings</option>` : null}
         <option value="default">${project ? `Use project default (${fallback})` : 'Use project default'}</option>
         <option value="claude">Claude Code</option>
         <option value="codex">Codex</option>
         <option value="local">Local</option>
       </select>
     </label>
+    ${claude ? html`<${IssueModelPart} projects=${projects} project=${project} />` : null}
   </div>`
+}
+
+/**
+ * The default option's label, naming the agent model of the shown Claude Code projects with no override: the alias's
+ * name, `Claude Code setting` when their `models` sets none, and none while it's unread or, on All, they differ.
+ */
+function defaultModelLabel(projects) {
+  const defaults = new Set(projects.filter(desk => desk.issueRunner.effective === 'claude')
+    .map(desk => desk.issueModel?.default ?? null))
+  const [model] = defaults
+  if (defaults.size !== 1 || model === null || model === undefined) {
+    return 'Use project default'
+  }
+  return `Use project default (${model === '' ? 'Claude Code setting' : MODEL_NAMES[model] ?? model})`
+}
+
+/** The Claude model every Claude run of the shown projects takes, or each run kind's own from `models` by default. */
+function IssueModelPart({ projects, project }) {
+  const current = shownChoice(projects, desk => desk.issueModel?.override ?? null)
+  return html`<label>${project ? 'Claude model' : 'Model for all projects'}
+    <select id="issue-model" aria-label=${`Claude model for ${project?.title ?? 'all projects'}`}
+      value=${current} aria-disabled=${ui.issueModelSaving ? 'true' : undefined}
+      onChange=${onChoice(current, MODEL_NAMES,
+        choice => saveChoice('issueModelSaving', '/api/issue-model', 'model', project, choice))}>
+      ${current === 'mixed' ? html`<option value="mixed" disabled>Mixed settings</option>` : null}
+      <option value="default">${defaultModelLabel(projects)}</option>
+      ${Object.entries(MODEL_NAMES).map(([value, name]) => html`<option key=${value} value=${value}>${name}</option>`)}
+    </select>
+  </label>`
 }
 
 function windowLabel(minutes) {

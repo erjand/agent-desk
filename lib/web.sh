@@ -6,8 +6,6 @@
 # It listens on 127.0.0.1 only, at port 7480 or AGENT_DESK_WEB_PORT when `on` runs.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 web_main() {
     lib=$(cd "$(dirname "$0")" && pwd)
     server=$(dirname "$lib")/web/server.ts

@@ -132,6 +132,23 @@ export function reviewCosts(repo: string): Map<number, ReviewCost> {
     .map(({ review, ...spent }) => [review, spent]))
 }
 
+/** When a run started, and when it ended, or null while it works; both in ISO 8601. */
+export type RunSpan = { startedAt: string; endedAt: string | null }
+
+/**
+ * The runs that worked on review `number`, oldest first: each agent run on an issue in `issues` or on the review, each
+ * fix run on it, and each run that reported it, such as the chore run that opened it. A run that never started, as
+ * one still requested or waiting on a gate, is left out, and so is one that stopped without an end time.
+ */
+export function reviewRuns(repo: string, number: number, issues: number[]): RunSpan[] {
+  const targets = [...issues.map(String), `pr-${number}`]
+  return rows<RunSpan>('SELECT started_at AS startedAt, ended_at AS endedAt FROM runs WHERE project = ?'
+    + " AND started_at IS NOT NULL AND (ended_at IS NOT NULL OR status = 'running')"
+    + ` AND ((kind = 'agent' AND target IN (${targets.map(() => '?').join(', ')}))`
+    + " OR (kind = 'fix' AND target = ?) OR review = ?) ORDER BY started_at, id",
+  repo, ...targets, String(number), number)
+}
+
 /** A finished chore run, by its chore's skill, with what its agent reported; nulls where it reported nothing. */
 export type ChoreRun = { skill: string; model: string | null; effort: string | null; minutes: number | null
   turns: number | null; review: number | null }
@@ -145,6 +162,15 @@ export function choreRuns(repo: string): ChoreRun[] {
   return rows<ChoreRun>('SELECT target AS skill, model, effort, minutes, turns, review FROM runs'
     + " WHERE project = ? AND kind = 'chore' AND status IN ('succeeded', 'failed', 'timed-out', 'lost')"
     + ' ORDER BY ended_at, id', repo)
+}
+
+/** A chore run's skill, the session its agent runs once it records one, and when it started; nulls until then. */
+export type StoredChoreRun = { skill: string; session: string | null; startedAt: string | null }
+
+/** A project's chore run `run`, or null when the project has no chore run by that id. */
+export function storedChoreRun(repo: string, run: number): StoredChoreRun | null {
+  return rows<StoredChoreRun>('SELECT target AS skill, session, started_at AS startedAt FROM runs'
+    + " WHERE project = ? AND id = ? AND kind = 'chore'", repo, run)[0] ?? null
 }
 
 /** An issue or a review as the store holds it: `state` is closed or a workflow state such as open or queued. */
@@ -190,6 +216,16 @@ export function storedReview(repo: string, number: number): StoredReview | null 
 export function storedLabels(repo: string, number: number): string[] {
   return rows<{ name: string }>('SELECT name FROM labels WHERE project = ? AND number = ? ORDER BY name', repo, number)
     .map(one => one.name)
+}
+
+/**
+ * An item's labels as its page shows them and the Labels picker edits them: its labels, and needs-design, which the
+ * store keeps as a state in place of a label, on an issue in that state.
+ */
+export function shownLabels(repo: string, number: number): string[] {
+  const item = storedItem(repo, number)
+  return item?.kind === 'issue' && item.state === 'needs-design'
+    ? [...storedLabels(repo, number), 'needs-design'].sort() : storedLabels(repo, number)
 }
 
 /**
@@ -258,6 +294,16 @@ function commentOf(row: CommentRow): StoredComment {
 export function storedComments(repo: string, number: number): StoredComment[] {
   return rows<CommentRow>('SELECT * FROM comments WHERE project = ? AND number = ? AND path IS NULL ORDER BY id', repo,
     number).map(commentOf)
+}
+
+/**
+ * When each note that an agent started in `folder` was posted, on any of the project's items, oldest first: the notes
+ * whose takeover line names the folder, as a pooled worktree's runs of several issues do.
+ */
+export function startsIn(repo: string, folder: string): string[] {
+  return rows<{ created_at: string }>('SELECT created_at FROM comments WHERE project = ? AND path IS NULL'
+    + " AND body LIKE 'An agent started%' AND instr(body, ?) > 0 ORDER BY created_at", repo, `in \`${folder}\``)
+    .map(row => row.created_at)
 }
 
 /** Comment `id` of a project, on any of its items, or null when it holds none by that id. */
@@ -342,23 +388,25 @@ export function storedLinked(repo: string, number: number, kind: string, outward
 export type StoredCheck = { id: number; name: string; status: string; attempt: number; recheck: number }
 
 /**
- * The checks of `head` on `branch` that the review shows, as lib/store.py's newest_checks picks them: the newest
- * attempt, or the failed first attempt while the second it queued waits or runs, or the passed check while a re-check
- * of a newer base waits or runs. None while no check of the head was queued, or each one was superseded or cancelled.
+ * Every attempt, oldest first, of the check of `head` on `branch` that the review's Checks tab lists: the newest check,
+ * or the one before it while the newest waits or runs its first attempt and the one before failed, or passed against an
+ * older base. Empty while no check of the head was queued, or each one was superseded or cancelled.
  */
 export function storedChecks(repo: string, branch: string, head: string | null): StoredCheck[] {
   if (!head) {
     return []
   }
-  const [newest, before] = rows<StoredCheck>('SELECT id, name, status, attempt, recheck FROM checks WHERE project = ?'
-    + " AND branch = ? AND head_sha = ? AND status NOT IN ('superseded', 'cancelled') ORDER BY id DESC LIMIT 2",
+  const found = rows<StoredCheck>('SELECT id, name, status, attempt, recheck FROM checks WHERE project = ?'
+    + " AND branch = ? AND head_sha = ? AND status NOT IN ('superseded', 'cancelled') ORDER BY id DESC LIMIT 3",
     repo, branch, head)
+  const [newest, before] = found
   if (newest === undefined) {
     return []
   }
-  const standing = ['queued', 'running'].includes(newest.status) && before !== undefined
+  const standing = newest.attempt === 1 && ['queued', 'running'].includes(newest.status) && before !== undefined
     && (['failed', 'timed-out', 'lost'].includes(before.status) || (newest.recheck === 1 && before.status === 'passed'))
-  return [standing && before ? before : newest]
+  const [last, first] = standing ? found.slice(1) : found
+  return last.attempt === 2 && first?.attempt === 1 ? [first, last] : [last]
 }
 
 /** Whether check `id` is one of the project's. */

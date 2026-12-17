@@ -1,6 +1,6 @@
 /* The selected card's panel, linked after app.css so its rules follow the page's: the header and the bar that stays
-   at the top, the sidebar, the agent's log, a PR's files, the conversation and comment box, rendered Markdown, and
-   the Dependencies tab. */
+   at the top, the sidebar, the agent's log, the conversation and comment box, rendered Markdown, and the Dependencies
+   tab. app-diff.css styles a review's Files Changed tab. */
 
 /* The selected card, as GitHub lays out an issue or a PR: a header, then the conversation beside a sidebar. */
 .detail article { max-width: var(--card-width); }
@@ -21,7 +21,7 @@
   padding: 8px 32px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
-  box-shadow: 0 1px 3px oklch(0 0 0 / 0.08);
+  box-shadow: var(--shadow-sticky);
   opacity: 0;
   pointer-events: none;
   transform: translateY(-4px);
@@ -56,9 +56,30 @@
 
 .title-edit input:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.confirm { display: contents; }
-/* Stop Command's question takes a line of its own above the card's buttons. */
-.confirm-ask { flex-basis: 100%; order: -1; color: var(--warning); font-size: 14px; }
+/* A button waiting for its confirm stays in its place, pressed, with Confirm and Cancel in a popover under it, so the
+   buttons beside it don't move. */
+.confirm { position: relative; display: inline-flex; }
+.confirm > button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -1px; }
+.confirm-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: max-content;
+  max-width: min(420px, 80vw);
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: var(--shadow-tip);
+}
+
+.confirm-pop.end { right: 0; left: auto; }
+/* Stop Command's question takes a line of its own above Confirm and Cancel. */
+.confirm-ask { flex-basis: 100%; color: var(--warning); font-size: 14px; }
 
 .close-detail {
   width: 32px;
@@ -116,6 +137,8 @@
   .gh-layout { grid-template-columns: minmax(0, 1fr); }
   .gh-side { position: static; max-height: none; overflow: visible; order: -1; display: flex; flex-wrap: wrap;
     gap: 0 24px; }
+  /* Delete Issue starts its own line under the other sections, as it ends the stacked sidebar. */
+  .side-delete { flex-basis: 100%; }
 }
 
 .side-section {
@@ -126,6 +149,8 @@
 }
 
 .side-section h4 { margin: 0 0 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
+/* The Project section's chip sits in the box a label pill has, so it lines up with the Labels section's first label. */
+.side-section > .chip { display: inline-block; vertical-align: top; }
 .side-section > a { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--fg); }
 .side-section .status-line { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px;
   overflow-wrap: anywhere; }
@@ -135,9 +160,20 @@
 /* A section's title with its action, such as the Labels section's Edit, at the right. */
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .side-head h4 { margin: 0; }
+/* A section's Edit overhangs its title's line, so the title and what follows line up with the sections beside it. */
+.side-section .side-head .small { margin-block: -3px; }
 /* The Labels section's picker under the item's labels, set off by a rule, with its box across the sidebar. */
 .side-section .label-picker { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-muted); }
 .side-section .label-new input { flex: 1 1 auto; width: auto; min-width: 0; }
+/* The Dependencies section's Edit, set off the same way: its blockers, then its parent, each row's title cut to one
+   line before its button. */
+.links-edit { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-muted); }
+.links-edit h5 { margin: 0 0 4px; font-size: 12px; font-weight: 600; }
+.links-edit h5:not(:first-child) { margin-top: 12px; }
+.links-edit p { margin: 0; font-size: 12px; }
+.links-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.links-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.links-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* A card's tabs wrap, with the diffstat after them, when an issue's page holds all five in a narrow panel. */
 .tabnav {
@@ -165,7 +201,7 @@
 .gh-main > .tabnav.pinned {
   margin-inline: -32px;
   padding-inline: 32px;
-  box-shadow: 0 1px 3px oklch(0 0 0 / 0.08);
+  box-shadow: var(--shadow-sticky);
 }
 
 /* A narrow window scrolls the page, which carries the panel at its full height, so the bar and the tabs stick to the
@@ -193,7 +229,7 @@
   line-height: 18px;
 }
 
-.agent-log {
+.agent-log, .check-log {
   max-height: 70vh;
   margin: 0;
   padding: 12px 16px;
@@ -210,6 +246,28 @@
 /* A beat, logged while the agent waits on a quiet tool call, reads muted, its time too. */
 .log-beat, .log-beat .log-time { color: var(--muted); }
 
+/* A check's log, which the row's Details opens under the row, in the agent log's style. A long log's first line says
+   how many earlier lines it leaves out. */
+.check-log-box {
+  margin: 0 16px 12px;
+  overflow: clip;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.check-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--panel);
+  font-size: 12px;
+}
+
+.check-log-head .raw { margin-left: auto; }
+.check-log-note { margin: 0; padding: 10px 12px; border-top: 1px solid var(--border); font-size: 12px; }
+.log-cut { color: var(--muted); font-style: italic; }
+
 button.link {
   height: auto;
   padding: 0;
@@ -221,141 +279,6 @@ button.link {
 }
 
 button.link:hover { background: none; text-decoration: underline; }
-
-/* A PR's files: each a box whose heading folds its diff, and the diff as GitHub draws it. */
-/* The files bar pins below the tabs, at the height the panel's scroll handler measures them into --tabs-height, and
-   covers the diffs that scroll under it. Its padding keeps its buttons off the tabs' border once pinned, and its
-   margins leave them where they would sit without it. Once the tabs pin, the bar reaches out over the panel's side
-   padding as they do and takes their shadow, which reaches the bar's place a few pixels of scroll before it pins. */
-.files-bar {
-  position: sticky;
-  top: calc(var(--bar-height, 0px) + var(--tabs-height, 0px) - var(--pin-inset));
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: -8px 0 4px;
-  padding: 8px 0;
-  background: var(--bg);
-  --narrow: 0;
-}
-
-.gh-main > .tabnav.pinned:has(~ .files-bar) { box-shadow: none; }
-
-.gh-main > .tabnav.pinned ~ .files-bar {
-  margin-inline: -32px;
-  padding-inline: 32px;
-  box-shadow: 0 1px 0 var(--border), 0 1px 3px 1px oklch(0 0 0 / 0.08);
-}
-
-@media (max-width: 900px) {
-  .gh-main > .tabnav.pinned ~ .files-bar { margin-inline: -16px; padding-inline: 16px; }
-}
-
-.files-bar .muted { margin-right: auto; }
-.tree-toggle .when-narrow { display: none; }
-
-/* The file tree left of the diffs: it stays in view below the pinned files bar, which the panel's scroll handler
-   measures into --files-bar-height, while the diffs scroll past, and scrolls on its own when it is taller than the
-   panel. A narrow panel hides it, and its button shows it above the diffs. */
-.files-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-.files-body.tree-wide { grid-template-columns: 260px minmax(0, 1fr); }
-.files-diffs { min-width: 0; }
-.file-tree { display: none; font-size: 13px; }
-
-.files-body.tree-wide .file-tree {
-  --tree-top: calc(var(--bar-height, 0px) + var(--tabs-height, 0px) + var(--files-bar-height, 0px)
-    - var(--pin-inset) + 4px);
-  position: sticky;
-  top: var(--tree-top);
-  display: block;
-  align-self: start;
-  max-height: calc(100dvh - 112px - var(--tree-top));
-  overflow-y: auto;
-}
-
-@container (max-width: 760px) {
-  .files-bar { --narrow: 1; }
-  .tree-toggle .when-wide { display: none; }
-  .tree-toggle .when-narrow { display: inline; }
-  .files-body.tree-wide { grid-template-columns: minmax(0, 1fr); }
-  .files-body.tree-wide .file-tree { display: none; }
-  .files-body.tree-narrow .file-tree { position: static; display: block; max-height: 50vh; overflow-y: auto; }
-}
-
-.tree-filter {
-  width: 100%;
-  height: 28px;
-  margin-bottom: 8px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--inset);
-  color: var(--fg);
-  font: 13px/1 var(--sans);
-}
-
-.tree-filter:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
-.tree-rows { margin: 0; padding: 0; list-style: none; }
-
-/* A row's 20px line box holds the name's descenders, which its ellipsis's overflow would clip at the button's
-   line-height of 1. */
-.tree-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  height: 28px;
-  padding: 0 8px 0 calc(8px + var(--depth) * 16px);
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  box-shadow: none;
-  color: var(--fg);
-  font: 400 13px/20px var(--sans);
-  text-align: left;
-}
-
-.tree-row:hover { background: var(--button-hover); }
-.tree-row.current { background: var(--wash); font-weight: 600; }
-.tree-row .caret { flex: none; width: 16px; color: var(--muted); font-size: 11px; text-align: center; }
-.tree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-status { flex: none; }
-.file-status.added { color: var(--success); }
-.file-status.deleted { color: var(--error); }
-.file-status.renamed { color: var(--warning); }
-.file-status.modified { color: var(--muted); }
-.tree-empty { margin: 4px 8px; font-size: 12px; }
-.file-head { gap: 10px; font-weight: 400; }
-.file-head .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
-/* A container, so a line's thread can fit the width the diff shows rather than the table's width. */
-.diff-scroll { overflow-x: auto; border-top: 1px solid var(--border); container-type: inline-size; }
-.diff { width: 100%; border-collapse: collapse; font: 12px/20px var(--mono); }
-.diff td { padding: 0 10px; vertical-align: top; }
-
-.diff .ln {
-  width: 1%;
-  min-width: 50px;
-  color: var(--muted);
-  text-align: right;
-  white-space: nowrap;
-  user-select: none;
-}
-
-.diff .code { white-space: pre; }
-.diff .sign { display: inline-block; width: 2ch; color: var(--muted); user-select: none; }
-.diff .add { background: color-mix(in srgb, var(--success) 12%, transparent); }
-.diff .add .ln { background: color-mix(in srgb, var(--success) 20%, transparent); }
-.diff .del { background: color-mix(in srgb, var(--error) 12%, transparent); }
-.diff .del .ln { background: color-mix(in srgb, var(--error) 20%, transparent); }
-.diff .hunk { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--muted); }
-
-.tabnav-extra { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 12px; }
-.lines { font-size: 12px; font-weight: 600; white-space: nowrap; }
-.diffstat { display: inline-flex; gap: 1px; }
-.diffstat span { width: 8px; height: 8px; border-radius: 1px; background: var(--wash); }
-.diffstat .added { background: var(--success); }
-.diffstat .removed { background: var(--error); }
 
 /* The conversation: each comment a box beside its writer's picture, on a line that joins them. */
 .timeline { position: relative; isolation: isolate; }
@@ -431,6 +354,8 @@ button.link:hover { background: none; text-decoration: underline; }
 .avatar-provider { background: #fff; }
 .avatar-provider img { width: 65%; height: 65%; }
 .avatar-openai img { width: 100%; height: 100%; }
+/* agent-desk's icon keeps its own rounded square, as GitHub draws an app's avatar. */
+.avatar-desk img { width: 100%; height: 100%; }
 .posting-footer { margin-top: 0.75rem; }
 
 .comment { flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
@@ -498,11 +423,19 @@ button.link:hover { background: none; text-decoration: underline; }
 
 .comment-write textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
 .comment-preview { min-height: 120px; padding: 8px 12px; border-bottom: 1px solid var(--border-muted); }
-.comment-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
-.comment-foot button { margin-left: auto; }
-.comment-foot .close-issue { display: flex; gap: 4px; margin-left: auto; }
-.comment-foot .close-issue button { margin-left: 0; }
-.comment-foot .close-issue + button { margin-left: 0; }
+/* A box's footer: its note at the left takes the free space, so any close choice and the buttons sit together at the
+   right, on the line they wrap to as well. */
+.comment-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+.comment-foot > .muted { margin-right: auto; }
+.comment-foot .close-issue { display: flex; gap: 4px; }
 /* A close as a duplicate names the original in a short field, with its title or what is wrong on a line under the
    choice, the field, and Close, so the row fits a narrow panel. */
 .comment-foot .close-issue { flex-wrap: wrap; align-items: center; justify-content: flex-end; min-width: 0; }
@@ -524,11 +457,9 @@ button.link:hover { background: none; text-decoration: underline; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Edit's box in place of a description, tall enough for a spec: Cancel and Save sit together at the right, and the
-   agent's note under them. */
+/* Edit's box in place of a description, tall enough for a spec, with the agent's note under its buttons. */
 .edit-box { border-color: var(--accent); }
 .edit-box .comment-write textarea { min-height: 50vh; }
-.edit-box .comment-foot button + button { margin-left: 0; }
 .edit-note { margin: 8px 0 0; font-size: 12px; text-align: right; }
 /* A comment's Edit box holds a comment, not a spec, so it starts shorter. */
 .edit-box.comment-edit .comment-write textarea { min-height: 8em; }
@@ -615,7 +546,7 @@ button.link:hover { background: none; text-decoration: underline; }
   overflow: visible;
 }
 
-.picture-viewer::backdrop { background: rgb(0 0 0 / 0.8); }
+.picture-viewer::backdrop { background: var(--backdrop-deep); }
 
 .picture-viewer img {
   display: block;
@@ -632,13 +563,30 @@ button.link:hover { background: none; text-decoration: underline; }
   width: 32px;
   padding: 0;
   border-color: transparent;
-  background: rgb(0 0 0 / 0.5);
+  background: var(--backdrop);
   box-shadow: none;
   color: #fff;
 }
 
-.picture-close:hover { background: rgb(0 0 0 / 0.75); }
-.picture-close svg { display: block; margin: auto; }
+.picture-close:hover { background: var(--backdrop-deep); }
+.picture-close svg, .picture-arrow svg { display: block; margin: auto; }
+
+/* The buttons to the previous and next picture, dimmer than the close button until hovered or focused. */
+.picture-arrow {
+  position: fixed;
+  top: calc(50% - 20px);
+  width: 32px;
+  height: 40px;
+  padding: 0;
+  border-color: transparent;
+  background: var(--backdrop);
+  box-shadow: none;
+  color: oklch(1 0 0 / 0.65);
+}
+
+.picture-arrow.previous { left: 12px; }
+.picture-arrow.next { right: 12px; }
+.picture-arrow:hover, .picture-arrow:focus-visible { background: var(--backdrop-deep); color: #fff; }
 
 .markdown code {
   padding: 0.2em 0.4em;
@@ -650,8 +598,10 @@ button.link:hover { background: none; text-decoration: underline; }
 .markdown pre { padding: 16px; border-radius: 6px; background: var(--inset); overflow: auto; font-size: 85%; }
 .markdown pre code { padding: 0; background: none; font-size: 100%; }
 .markdown blockquote { padding: 0 1em; border-left: 0.25em solid var(--border); color: var(--muted); }
+/* A cell breaks a word only when the word is longer than its column. With `anywhere`, the browser shrinks a column of
+   short words to a letter per line; with `break-word`, a table wider than the panel scrolls in its own box. */
 .markdown table { display: block; width: max-content; max-width: 100%; overflow: auto; border-collapse: collapse; }
-.markdown th, .markdown td { padding: 6px 13px; border: 1px solid var(--border); }
+.markdown th, .markdown td { padding: 6px 13px; border: 1px solid var(--border); overflow-wrap: break-word; }
 .markdown th { font-weight: 600; }
 .markdown tr:nth-child(2n) { background: var(--panel); }
 .markdown hr { height: 0.25em; margin: 24px 0; border: 0; background: var(--border); }
@@ -682,88 +632,6 @@ button.link:hover { background: none; text-decoration: underline; }
 .deps-summary { display: grid; gap: 4px; }
 .progress { height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
 .progress span { display: block; height: 100%; background: var(--done); }
-
-/* A review's line comments: the + that opens a line's comment box, and the comments and box under the line. */
-.diff .ln.commentable { cursor: pointer; }
-.diff .ln.commentable:hover { color: var(--accent); }
-.diff .code { position: relative; }
-
-.diff .add-line-comment {
-  position: absolute;
-  top: 1px;
-  left: -9px;
-  width: 18px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: var(--accent);
-  box-shadow: none;
-  color: #ffffff;
-  font: 600 13px/18px var(--sans);
-  opacity: 0;
-}
-
-.diff tr:hover .add-line-comment, .diff .add-line-comment:focus-visible { opacity: 1; }
-.diff .thread-row td { padding: 0; border-block: 1px solid var(--border-muted); }
-
-/*
- * A line's thread fits the width the diff shows, less its margins, up to 820px, and stays in view while a long line
- * scrolls the diff sideways.
- */
-.line-thread {
-  position: sticky;
-  left: 0;
-  display: grid;
-  gap: 8px;
-  max-width: min(820px, 100cqi - 128px);
-  margin: 8px 12px 8px 116px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  font: 14px/1.5 var(--sans);
-  white-space: normal;
-}
-
-.line-thread .reply { justify-self: start; }
-.line-comment { display: flex; gap: 8px; }
-.line-comment + .line-comment { padding-top: 8px; border-top: 1px solid var(--border-muted); }
-.line-comment-main { flex: 1; min-width: 0; }
-.line-comment-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; margin-bottom: 4px;
-  font-size: 13px; }
-.line-comment-main .reactions { margin-top: 6px; }
-.line-comment-head button.small { margin-left: 4px; }
-/* A line comment's Edit box keeps its buttons beside its note, as the line form does, within a narrow thread. */
-.line-comment .edit-box .comment-foot .muted { flex: 1 1 200px; }
-.badge.unsent { color: var(--warning); }
-.badge.outdated { color: var(--muted); }
-
-.line-form textarea {
-  display: block;
-  width: 100%;
-  min-height: 72px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--inset);
-  color: var(--fg);
-  font: 14px/1.5 var(--sans);
-  resize: vertical;
-}
-
-.line-form textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
-.line-form .comment-foot .muted { flex: 1 1 200px; }
-.line-form .comment-foot button { margin-left: 0; }
-
-/* Line comments the diff can't place, above it: an outdated one shows the code it was made on. */
-.aside-comments .box-head.static { gap: 8px; cursor: default; }
-.aside-comments .box-head.static:hover { background: var(--panel); }
-.aside-comment { display: grid; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border-muted); }
-.aside-comment .diff-scroll { border: 1px solid var(--border-muted); border-radius: 6px; }
-.aside-comment .diff .commented { background: color-mix(in srgb, var(--warning) 14%, transparent); }
-.aside-where { font-size: 12px; }
-.aside-gone { margin: 0; font-size: 12px; }
 
 /* A body cut at its Decisions Needed sections, as app-decisions.js draws it: the runs of Markdown and the sections
    stack with the gaps the whole body would have, and each section holds its own margins so its form sits under it. */
@@ -823,8 +691,7 @@ button.link:hover { background: none; text-decoration: underline; }
   background: var(--bg);
 }
 
-.answer-form .comment-foot { justify-content: flex-end; margin-top: 0; }
-.answer-form .comment-foot button { margin-left: 0; }
+.answer-form .comment-foot { margin-top: 0; }
 .answer-again { margin-top: 8px; }
 
 /* The New Issue form in place of the card, as GitHub's new-issue page: each field under its name, the body's Markdown
@@ -891,10 +758,10 @@ button.link.delete-issue:hover { color: var(--error); }
   border-radius: 12px;
   background: var(--bg);
   color: var(--fg);
-  box-shadow: 0 8px 24px oklch(0 0 0 / 0.2);
+  box-shadow: var(--shadow-float);
 }
 
-.delete-dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+.delete-dialog::backdrop { background: var(--backdrop); }
 .delete-form { display: flex; flex-direction: column; gap: 12px; padding: 16px; font-size: 14px; }
 .delete-form h2 { margin: 0; font-size: 16px; }
 .delete-form p { margin: 0; line-height: 1.5; }
@@ -913,7 +780,7 @@ button.link.delete-issue:hover { color: var(--error); }
 .delete-form input:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
 .delete-error { color: var(--error); }
 .delete-buttons { display: flex; justify-content: flex-end; gap: 8px; }
-.delete-buttons button.danger:not(:disabled) { background: var(--solid-danger); border-color: oklch(0 0 0 / 0.15);
+.delete-buttons button.danger:not(:disabled) { background: var(--solid-danger); border-color: var(--solid-edge);
   color: #ffffff; }
 
 /* A chore's page: its skill's description as a lead paragraph, the skill and the project's profile each in a box with
@@ -923,3 +790,26 @@ button.link.delete-issue:hover { color: var(--error); }
 .chore-path { margin: 6px 0 0; font-size: 12px; }
 .chore-heading { margin: 24px 0 8px; font-size: 16px; font-weight: 600; }
 .chore-warning { padding: 8px 12px; border: 1px solid var(--warning); border-radius: 6px; color: var(--warning); }
+
+/* The comment box's avatar, a button that opens the field for the person's name. */
+.me { position: relative; flex: none; align-self: flex-start; }
+.me-button { display: block; padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; }
+.me-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.me-name {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 6px);
+  left: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: var(--shadow-float);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.me-name label { display: flex; gap: 8px; align-items: center; }
+.me-name input { width: 14rem; }

@@ -14,8 +14,6 @@
 # task, and it exits with desk_stopped.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 close_parent_main() {
     issue=${1:?usage: close-parent.sh <issue>}
     if [[ ! $issue =~ ^[0-9]+$ ]]; then
@@ -46,9 +44,11 @@ issue agent-ready to check it again."
     python3 -B "$desk_lib/hold.py" spend "$issue" || true
     # A check builds nothing, so it waits for a discussion's memory, whatever the issue's labels.
     desk_memory_start discuss
-    # Removes the worktree however the run ends; a stop, as at the time limit, ends the script through its EXIT trap.
+    # Removes the worktree however the run ends, including after a stop, as Cancel or the time limit does. The TERM trap
+    # waits for the command that runs, then ends the script with the same signal, since systemd counts an exit with 143
+    # as a failure and not as a cancelled run.
     trap close_parent_end EXIT
-    trap 'exit 143' TERM
+    trap 'trap - TERM; kill -TERM $$' TERM
 
     desk_note issue "$issue" "A parent check started on this issue, to close it once its closed sub-issues meet its \
 Done When$run_link. $(desk_takeover_note "$dest" "$session" " while it runs")"

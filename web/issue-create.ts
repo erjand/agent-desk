@@ -10,7 +10,7 @@ import type { Desk } from './state.ts'
 // The task template a new issue's body starts from, in the project's main checkout, as the create-issue skill reads it.
 const TASK_TEMPLATE = '.github/ISSUE_TEMPLATE/task.md'
 // The body a project without a task template starts from: the create-issue skill's sections.
-const DEFAULT_TEMPLATE = '## Goal\n\n## Done When\n\n## Notes\n'
+const DEFAULT_TEMPLATE = '## Problem\n\n## Done When\n\n## Notes\n'
 
 // The longest label name an issue or a review may carry, as GitHub caps one.
 export const MAX_LABEL = 50
@@ -20,7 +20,7 @@ const PLAIN_LABEL = /^(?!\s)[^\p{Cc},]*(?<!\s)$/u
 type Refusal = { status: number; error: string }
 
 // Why the page refuses a label name that isn't plain, as plainLabel reads it.
-export const LABEL_RULE = `a label is a name on one line, of at most ${MAX_LABEL} characters, without commas`
+export const LABEL_RULE = `a label is one line of up to ${MAX_LABEL} characters, without commas`
 
 /** Whether `name` is a label an issue or a review may carry: a plain one-line name of at most MAX_LABEL characters. */
 export function plainLabel(name: unknown): name is string {
@@ -63,32 +63,32 @@ export async function createIssue(desk: Desk, sent: { title?: unknown; body?: un
     return { status: 400, error: 'a new issue needs a title' }
   }
   if (title.length > MAX_TITLE) {
-    return { status: 400, error: `a title holds at most ${MAX_TITLE} characters` }
+    return { status: 400, error: `a title can be up to ${MAX_TITLE} characters long` }
   }
   const body = sent.body ?? ''
   if (typeof body !== 'string') {
     return { status: 400, error: 'a description is text' }
   }
   if (body.length > MAX_COMMENT) {
-    return { status: 400, error: `a description holds at most ${MAX_COMMENT} characters` }
+    return { status: 400, error: `a description can be up to ${MAX_COMMENT} characters long` }
   }
   const labels = sent.labels ?? []
   if (!Array.isArray(labels)) {
-    return { status: 400, error: 'labels come as a list of names' }
+    return { status: 400, error: 'labels must be a list of names' }
   }
   if (!labels.every(plainLabel)) {
     return { status: 400, error: LABEL_RULE }
   }
   if (sent.agentReady !== undefined && typeof sent.agentReady !== 'boolean') {
-    return { status: 400, error: 'Agent-Ready is on or off' }
+    return { status: 400, error: 'Agent-Ready must be on or off' }
   }
   const parent = sent.parent ?? null
   if (parent !== null && !issueNumber(parent)) {
-    return { status: 400, error: 'a parent is one issue number' }
+    return { status: 400, error: 'the parent must be one issue number' }
   }
   const blockedBy = sent.blockedBy ?? []
   if (!Array.isArray(blockedBy) || !blockedBy.every(issueNumber)) {
-    return { status: 400, error: 'Blocked By takes issue numbers' }
+    return { status: 400, error: 'Blocked By must list issue numbers' }
   }
   // `--title=` and `--label=` keep a value that starts with a dash from reading as an option.
   const flags = [...new Set([...labels as string[], ...sent.agentReady === true ? ['agent-ready'] : []])]
@@ -101,5 +101,5 @@ export async function createIssue(desk: Desk, sent: { title?: unknown; body?: un
     return { status: 409, error: done.error }
   }
   const number = Number(done.out.trim())
-  return issueNumber(number) ? { number } : { status: 502, error: 'the store printed no number for the new issue' }
+  return issueNumber(number) ? { number } : { status: 502, error: "the store didn't print a number for the new issue" }
 }

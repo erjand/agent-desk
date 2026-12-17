@@ -4,13 +4,11 @@
 #   agent-desk chores tick-all    what the 5-minute timer runs: agent-desk merges tick, fixes tick, chores tick,
 #                                 and chores status, which saves the table the board reads, in each project
 #   agent-desk chores merges-all  what the 1-minute timer runs: agent-desk merges tick in each project with reviews
-#                                 queued, and agent-desk pushes tick in each project
+#                                 queued or a batch under test, and agent-desk pushes tick in each project
 # Monotonic timers pause while the machine sleeps, so a chore never fires the moment it wakes. The merge queue gets a
 # timer of its own because each step waits only on local checks, and the push queue retries a failed push on it.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 chores_timer_main() {
     lib=$(cd "$(dirname "$0")" && pwd)
     projects=${XDG_CONFIG_HOME:-$HOME/.config}/agent-desk/projects
@@ -44,8 +42,9 @@ chores_timer_main() {
             state=${XDG_STATE_HOME:-$HOME/.local/state}/agent-desk/merges
             while read -r repo path; do
                 [[ -n ${path:-} && -f $path/.agent-desk.json ]] || continue
-                # Only a queue holding a review needs a tick, which pushes too; any other project only pushes.
-                if grep -q '"pr"' "$state/${repo/\//__}.json" 2>/dev/null; then
+                # Only a queue holding a review, or a batch whose reviews all left, needs a tick, which pushes too; any
+                # other project only pushes.
+                if grep -qE '"(pr|batch)"' "$state/${repo/\//__}.json" 2>/dev/null; then
                     (cd "$path" && "$lib/merges.sh" tick </dev/null) || echo "$repo: the merges tick failed."
                 else
                     (cd "$path" && "$lib/pushes.sh" tick </dev/null) || echo "$repo: the pushes tick failed."

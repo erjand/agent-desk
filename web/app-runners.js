@@ -1,8 +1,9 @@
 // The Runners sidebar: one table of the shown projects' dispatcher slots under its title, rows with the steppers that
-// set each project's agent and gpu slots, one row per slot with what works in it or `free`, and each project's local
-// sessions started with `agent-desk start`, which take no slot, after its slots.
+// set each project's agent and gpu slots and the switch that sets its worktree mode, one row per slot with what works
+// in it or `free`, and each project's local sessions started with `agent-desk start`, which take no slot, after its
+// slots.
 import { html } from './vendor/preact-htm.js'
-import { Chip, chipWidth, Numbers } from './app-parts.js'
+import { Chip, chipWidth, Numbers, SideClose } from './app-parts.js'
 import { deskOf, draw, post, runnerProjects, select, ui, visit, worksIn } from './app-state.js'
 
 /** The most characters the Project column gives a chip, so a long project title leaves room for Title. */
@@ -88,10 +89,11 @@ export function SlotRow({ desk, slot, shown, chip = null }) {
 
 /**
  * Sets a project's slots of `kind`, agent or gpu, to `count` through the server, as `agent-desk slots <repo>
- * <kind>=<n>` does, or with null drops the override so the project follows its `.agent-desk.json` again. The steppers
- * wait for the answer before they take another press, and the server's next state shows the new count.
+ * <kind>=<n>` does, or its worktree mode with `worktree` and a mode, or with null drops the override so the project
+ * follows its `.agent-desk.json` again. The steppers and the switch wait for the answer before they take another
+ * press, and the server's next state shows the new count.
  */
-export async function setSlots(desk, kind, count) {
+async function setSlots(desk, kind, count) {
   ui.slotsSaving.add(desk)
   draw()
   const sent = count === null ? { desk, reset: kind } : { desk, [kind]: count }
@@ -122,7 +124,7 @@ function SlotsRow({ desk, kind, count, config, override, most, back, tone, chip 
   </tr>`
 }
 
-// The most agent slots the stepper sets, as server.ts's MAX_SLOTS.
+// The most agent slots the stepper sets, as server-writes.ts's MAX_SLOTS.
 const MAX_AGENT_SLOTS = 20
 
 /**
@@ -132,7 +134,7 @@ const MAX_AGENT_SLOTS = 20
 export function AgentSlotsRow({ desk, agents, tone, chip = null }) {
   return html`<${SlotsRow} desk=${desk} kind="agent" count=${agents.count} config=${agents.config}
     override=${agents.override} most=${MAX_AGENT_SLOTS}
-    back=${`Back to the ${agents.config} agent slots .agent-desk.json sets`} tone=${tone} chip=${chip} />`
+    back=${`Back to the ${agents.config} agent slots that .agent-desk.json sets`} tone=${tone} chip=${chip} />`
 }
 
 /**
@@ -144,16 +146,45 @@ export function GpuSlotsRow({ desk, agents, gpu, busy, chip = null }) {
   const count = Math.min(gpu.count ?? agents.count, agents.count)
   const config = Math.min(gpu.config ?? agents.count, agents.count)
   const tone = busy >= count ? 'full' : busy > 0 ? 'busy' : 'free'
-  const back = gpu.config === null ? 'Back to the agent count, since .agent-desk.json sets no gpu slots'
-    : `Back to the ${gpu.config} gpu slots .agent-desk.json sets`
+  const back = gpu.config === null ? 'Back to the agent count, since .agent-desk.json doesn\'t set gpu slots'
+    : `Back to the ${gpu.config} gpu slots that .agent-desk.json sets`
   return html`<${SlotsRow} desk=${desk} kind="gpu" count=${count} config=${config} override=${gpu.override}
     most=${agents.count} back=${back} tone=${tone} chip=${chip} />`
 }
 
+// The worktree mode switch's choices: each mode, its label, and what it does.
+const WORKTREE_MODES = [
+  ['worktrees', 'Worktrees', 'Runs work side by side, each in a pooled worktree of its own'],
+  ['branch', 'Branch', 'Agent, chore, and fix runs take turns in one checkout, one at a time'],
+]
+
+/**
+ * A project's worktree mode row, under its steppers: a two-way switch of Worktrees and Branch, and Reset when an
+ * override sets the mode, whose tip names the config's mode it goes back to. A change applies to the runs that start
+ * next.
+ */
+export function WorktreeModeRow({ desk, worktree, chip = null }) {
+  const saving = ui.slotsSaving.has(desk)
+  const name = mode => WORKTREE_MODES.find(([one]) => one === mode)?.[1] ?? mode
+  return html`<tr class="runner-row slot-control worktree">
+    <${ProjectCell} desk=${desk} chip=${chip} />
+    <${RunnerCell} kind="checkout" busy=${false} tone="free" />
+    <td class="slots" colspan="3"><div class="slot-line">
+      <span class="worktree-modes" role="group" aria-label="Worktree mode">${WORKTREE_MODES.map(([mode, label, tip]) =>
+        html`<button type="button" key=${mode} title=${tip} aria-pressed=${String(worktree.count === mode)}
+          disabled=${saving} onClick=${() => worktree.count !== mode && setSlots(desk, 'worktree', mode)}
+          >${label}</button>`)}
+      </span>
+    ${worktree.override ? html`<button type="button" class="reset" disabled=${saving}
+      title=${`Back to ${name(worktree.config)}, which .agent-desk.json sets`}
+      onClick=${() => setSlots(desk, 'worktree', null)}>Reset</button>` : null}</div></td>
+  </tr>`
+}
+
 /**
  * The Runners sidebar, in History's column: its title, then one table with a header row. Each shown project's rows sit
- * together in the page's order: the agent and GPU steppers, one row per slot, and each local
- * session. On All a Project column names each group on its first row and a rule separates
+ * together in the page's order: the agent and GPU steppers, the worktree mode switch, one row per
+ * slot, and each local session. On All a Project column names each group on its first row and a rule separates
  * one group from the next; a project's tab shows one group and leaves both out. `shown` holds the ids of the cards the
  * list shows, which a pressed row selects.
  */
@@ -162,7 +193,7 @@ export function Runners({ shown }) {
   const all = ui.tab === 'all'
   const chipAt = at => (all ? at === 0 : null)
   return html`<aside class="runners-side" aria-label="Runners" style=${{ '--chip-width': `${projectWidth()}ch` }}>
-    <div class="side-head"><h2>Runners</h2></div>
+    <div class="side-head"><h2>Runners</h2><${SideClose} side="runners" /></div>
     ${projects.length === 0 ? html`<p class="muted">No board has been read yet.</p>` : html`<table
       class=${`runners-table ${all ? 'all' : ''}`}>
       <colgroup>
@@ -176,13 +207,15 @@ export function Runners({ shown }) {
         <th class="title">Title</th>
         <th class="time">Time</th>
       </tr></thead>
-      ${projects.map(({ desk, slots, rows, locals, agents, gpu }) => {
-        const top = agents ? (gpu ? 2 : 1) : 0
+      ${projects.map(({ desk, slots, rows, locals, agents, gpu, worktree }) => {
+        const steppers = agents ? (gpu ? 2 : 1) : 0
+        const top = steppers + (worktree ? 1 : 0)
         return html`<tbody key=${desk}>
         ${agents ? html`<${AgentSlotsRow} desk=${desk} agents=${agents}
           tone=${slots.find(one => one.kind === 'agent')?.tone ?? 'free'} chip=${chipAt(0)} />` : null}
         ${agents && gpu ? html`<${GpuSlotsRow} desk=${desk} agents=${agents} gpu=${gpu} busy=${gpu.busy}
           chip=${chipAt(1)} />` : null}
+        ${worktree ? html`<${WorktreeModeRow} desk=${desk} worktree=${worktree} chip=${chipAt(steppers)} />` : null}
         ${rows.map((slot, at) => html`<${SlotRow} key=${slot.row?.key ?? `${slot.kind}-${at}`} desk=${desk} slot=${slot}
           shown=${shown} chip=${chipAt(top + at)} />`)}
         ${locals.map((row, at) => html`<${Runner} key=${row.key} kind="local" row=${row} desk=${desk} shown=${shown}

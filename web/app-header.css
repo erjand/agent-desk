@@ -80,7 +80,7 @@ header { flex: none; background: var(--chrome); border-bottom: 1px solid var(--b
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg);
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.2);
+  box-shadow: var(--shadow-float);
   font-size: 13px;
   line-height: 1.4;
 }
@@ -181,7 +181,7 @@ button[data-tip]::after {
   padding: 6px 8px;
   border-radius: 6px;
   background: var(--fg);
-  box-shadow: 0 4px 12px rgb(0 0 0 / 0.2);
+  box-shadow: var(--shadow-tip);
   color: var(--bg);
   content: attr(data-tip);
   content: attr(data-tip) / "";
@@ -276,3 +276,38 @@ header > nav button[aria-current="true"] {
 header > nav .tab-mode { font-size: 12px; line-height: 18px; }
 
 .bar button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+
+/* The restart notice's Restart button, beside its text, and the Server dialog the bar's Server button opens: the web
+   server's journal in a box that scrolls, with Close and Restart under it, or where a server in a terminal keeps them. */
+.code-notice .restart-server { height: 20px; margin-left: 6px; vertical-align: baseline; }
+
+.server-dialog:modal {
+  width: min(880px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow-float);
+}
+
+.server-dialog::backdrop { background: var(--backdrop); }
+.server-sheet { display: flex; flex-direction: column; gap: 12px; padding: 16px; font-size: 14px; }
+.server-sheet h2 { margin: 0; font-size: 16px; }
+.server-sheet p { margin: 0; line-height: 1.5; }
+
+.web-log {
+  height: min(60vh, 520px);
+  margin: 0;
+  padding: 8px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--inset);
+  font: 12px/1.45 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.server-error { color: var(--error); }
+.server-buttons { display: flex; justify-content: flex-end; gap: 8px; }

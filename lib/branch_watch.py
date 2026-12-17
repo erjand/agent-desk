@@ -1,9 +1,10 @@
 """
 The dispatcher's branch checks: BranchWatch reads each project's agent/* heads, records each move, queues a check of
-a branch's newest head, queues a re-check of a ready review whose base moved since its head's check in a project that
-sets `testOnBaseMove`, and starts each queued check as lib/checks.py's unit. lib/dispatch.py's Dispatcher ticks it on
-each wake and passes itself as the host, whose desk, running runs, mode, systemd, say, and desk_lib the watch uses, so
-this module never imports lib/dispatch.py.
+a branch's newest head once no run works the branch, unless its open review is a draft, queues a check of a ready review's head that has none, queues
+a re-check of a ready review whose base moved since its head's check in a project that sets `testOnBaseMove`, and
+starts each queued check as lib/checks.py's unit. lib/dispatch.py's Dispatcher ticks it on each wake and passes itself
+as the host, whose desk, running runs, mode, systemd, say, and desk_lib the watch uses, so this module never imports
+lib/dispatch.py.
 """
 
 import collections
@@ -12,11 +13,11 @@ import sys
 
 import checks
 import hold
-import memory
-from config import read as read_config
-from run_units import CARRIED_ENV, checkout_of, projects, quoted, run_env, slots_of, tmp_folder, unit_command
+import landing
+from config import read as read_config, run_env
+from run_units import CARRIED_ENV, checkout_of, projects, quoted, slots_of, tmp_folder, unit_command
 
-# How long a branch's head stands still before its check starts, unless the run working the branch ends first.
+# How long a branch's head that no run works stands still before its check starts.
 SETTLE_SECONDS = 60
 # How often the dispatcher reads each project's agent/* heads. One `git for-each-ref` costs about half a millisecond
 # of CPU, so five projects read on every 200 ms wake would take about 1% of a core.
@@ -40,12 +41,14 @@ class BranchWatch:
     """
     Notices each move of a project's agent/* heads and checks the newest head of each branch: it records the move as
     a `branch-moved` event, which supersedes the branch's checks of older heads, and queues a check once the run
-    working the branch ends or the head stands still for SETTLE_SECONDS. A queued check starts in a `check` slot as
-    lib/checks.py's unit. Whenever an open review's head or its base moves, it also tries the head against the base
-    with `git merge-tree` and records whether it merges, whether or not the project has a `test` command. In a project
-    that sets `testOnBaseMove`, a ready review that merges cleanly and whose head's check merged an older commit of
-    its base gets a re-check of the head merged with the base's newest commit, once that commit stands still for
-    SETTLE_SECONDS; a newer commit supersedes the re-check of an older one.
+    working the branch ends, or once the head of a branch no run works stands still for SETTLE_SECONDS. A branch whose open review is a draft gets no
+    check then; an agent can ask for one with `review checks --watch`, and once the review is ready, a head without a
+    check gets one. A queued check starts in a `check` slot as lib/checks.py's unit. Whenever an open review's head or
+    its base moves, it also tries the head against the base with `git merge-tree` and records whether it merges,
+    whether or not the project has a `test` command. In a project that sets `testOnBaseMove`, a ready review that
+    merges cleanly and whose head's check merged an older commit of its base gets a re-check of the head merged with
+    the base's newest commit, once that commit stands still for SETTLE_SECONDS; a newer commit supersedes the re-check
+    of an older one.
     """
 
     def __init__(self, dispatcher):
@@ -63,6 +66,8 @@ class BranchWatch:
         self.rebasing = {}
         # Whether one commit holds another, by the pair, so a review that waits to settle asks git once.
         self.holds = {}
+        # The head of each (project, branch) with a ready review that ready_heads last looked at.
+        self.looked = {}
 
     def rebuild(self, live):
         """
@@ -71,7 +76,7 @@ class BranchWatch:
         check. settle() still skips a head its base holds or whose project has no `test` command.
         """
         now = self.host.clock()
-        self.heads, self.settling, self.rebasing, self.read = {}, {}, {}, None
+        self.heads, self.settling, self.rebasing, self.looked, self.read = {}, {}, {}, {}, None
         for project, checkout in projects():
             for branch, head in self.desk.branch_heads(project).items():
                 self.heads[(project, branch)] = head
@@ -100,6 +105,7 @@ class BranchWatch:
                     self.moved(project, checkout, branch, heads.get(branch), known.get(branch), now)
                     moved = True
             self.try_merges(project, checkout, bases)
+            self.ready_heads(project, checkout)
             self.recheck(project, checkout, bases, now)
         self.settle(now)
         self.start_queued(dict(listed))
@@ -138,6 +144,18 @@ class BranchWatch:
                 if mergeable != one["mergeable"]:
                     self.host.say(f"{one['branch']} at {head[:12]} {mergeable.lower()} with {base} at "
                                   f"{base_sha[:12]} in {project}.")
+
+    def ready_heads(self, project, checkout):
+        """
+        Queues a check of each ready review's head that doesn't wait to settle and was never checked, as when a draft
+        whose agent didn't ask for a check of its head becomes ready.
+        """
+        for one in self.desk.merge_targets(project):
+            key, head = (project, one["branch"]), one["head_sha"]
+            if one["draft"] or head is None or key in self.settling or self.looked.get(key) == head:
+                continue
+            self.looked[key] = head
+            self.queue(project, checkout, one["branch"], head)
 
     def recheck(self, project, checkout, bases, now):
         """
@@ -201,25 +219,34 @@ class BranchWatch:
         return self.holds[key]
 
     def settle(self, now):
-        """Queues a check of each head whose branch's run ended, or that stood still for SETTLE_SECONDS."""
+        """
+        Queues a check of each head whose branch's run ended, or whose branch no run works and that stood still for
+        SETTLE_SECONDS, unless its branch's open review is a draft. A head whose branch a run works waits for the run
+        to end, so the check doesn't run beside the run's own tests.
+        """
         if not self.settling:
             return
         worked = self.worked()
         for key, entry in list(self.settling.items()):
             busy = key in worked
             entry["worked"] |= busy
-            if now - entry["since"] < SETTLE_SECONDS and (busy or not entry["worked"]):
+            if busy or (now - entry["since"] < SETTLE_SECONDS and not entry["worked"]):
                 continue
             self.settling.pop(key)
             project, branch = key
-            head, checkout = entry["head"], entry["checkout"]
-            # A project without a `test` command gets no check, and the head's own base holding it leaves nothing to
-            # test.
-            if (not checks.test_command(read_config(checkout)) or self.desk.checked(project, branch, head)
-                    or checks.contains(checkout, head, checks.base_of(self.desk, project, branch))):
-                continue
-            check = self.desk.check_queue(project, branch, head)
-            self.host.say(f"Queued check {check} of {branch} at {head[:12]} in {project}.")
+            if not any(one["branch"] == branch and one["draft"] for one in self.desk.merge_targets(project)):
+                self.queue(project, entry["checkout"], branch, entry["head"])
+
+    def queue(self, project, checkout, branch, head):
+        """
+        Queues a check of `head`, unless the project has no `test` command, the head was checked before, or the head's
+        own base holds it, which leaves nothing to test.
+        """
+        if (not checks.test_command(read_config(checkout)) or self.desk.checked(project, branch, head)
+                or checks.contains(checkout, head, checks.base_of(self.desk, project, branch))):
+            return
+        check = self.desk.check_queue(project, branch, head)
+        self.host.say(f"Queued check {check} of {branch} at {head[:12]} in {project}.")
 
     def worked(self):
         """The (project, branch) of each run working now."""
@@ -228,8 +255,9 @@ class BranchWatch:
     def start_queued(self, checkouts):
         """
         Starts each queued check, oldest first, while its project has a free `check` slot. A held project starts only
-        the checks of branches a run still works, so the runs Hold lets go on can finish. Records why each check left
-        waiting waits, as the dispatcher records a request's.
+        the checks of branches a run still works, so the runs Hold lets go on can finish. A project whose main checkout
+        runs its sync, or whose last sync failed, starts none, since a check copies its seeds from there. Records why
+        each check left waiting waits, as the dispatcher records a request's.
         """
         # A re-check starts after every other check, so it never takes a slot from a moved head's check or the
         # merge queue's.
@@ -237,12 +265,14 @@ class BranchWatch:
         if not queued:
             return
         running = collections.Counter(row["project"] for row in self.desk.checks(("running",)))
-        state, worked = self.host.mode(), self.worked()
+        state, worked, syncs = self.host.mode(), self.worked(), {}
         for row in queued:
             project = row["project"]
             checkout = checkouts.get(project) or checkout_of(self.desk, project)
             config = read_config(checkout) if checkout else {}
             mode = hold.mode_of(state, project)
+            if checkout and project not in syncs:
+                syncs[project] = landing.sync_hold(checkout)
             if not checks.test_command(config):
                 self.host.say(f"Check {row['id']} ends as cancelled: {project} has no test command.")
                 self.desk.check_ended(row["id"], "cancelled")
@@ -251,6 +281,8 @@ class BranchWatch:
                 self.desk.check_ended(row["id"], "cancelled")
             elif mode == "held" and (project, row["branch"]) not in worked:
                 self.note(row, "mode", *hold.MODE_WAITS[mode])
+            elif syncs.get(project):
+                self.note(row, "sync", *landing.hold_wait(syncs[project]))
             elif running[project] >= (slots := slots_of(config, hold.slot_override(state, project))["check"]):
                 self.note(row, "slot", "a free check slot", f"its project's {slots} check slots are busy")
             elif self.start(row, checkout, config):
@@ -276,8 +308,9 @@ class BranchWatch:
         env.update({"AGENT_DESK_UNIT": unit, "GH_REPO": project})
         done = self.host.systemd(unit_command(
             unit, f"agent-desk check of {row['branch']} at {row['head_sha'][:12]} in {project}", checkout,
-            checks.test_minutes(config), memory.default_gb("agentMemoryHigh"), handler, env,
-            [sys.executable, "-B", script, "run", check, checkout], tmp_folder("check", check)))
+            checks.test_minutes(config), checks.check_memory_gb(config), handler, env,
+            [sys.executable, "-B", script, "run", check, checkout], tmp_folder("check", check),
+            checks.check_cpus(config)))
         if done.returncode != 0:
             self.host.say(f"Check {check} failed to start: {(done.stderr or done.stdout).strip()}")
             self.desk.check_ended(check, "failed")
@@ -286,7 +319,8 @@ class BranchWatch:
         return True
 
     def reconcile(self, live):
-        """Ends a running check whose unit vanished without recording its end, and removes its scratch worktree."""
+        """Ends a running check whose unit vanished without recording its end, and drops its link to its slot's
+        worktree."""
         for row in self.desk.checks(("running",)):
             if checks.unit_name(row["project"], row["id"]) in live:
                 continue
@@ -294,4 +328,4 @@ class BranchWatch:
             self.desk.check_ended(row["id"], "lost")
             checkout = checkout_of(self.desk, row["project"])
             if checkout:
-                checks.remove_worktree(checkout, checks.work_path(row["project"], row["id"]))
+                checks.forget(checkout, row["project"], row["id"])

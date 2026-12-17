@@ -440,10 +440,10 @@ test('Open without the web page says how to start it and how to read the item in
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'open-next-64' })
   expect(await ui.find({ type: 'Text',
-    text: "The web page isn't running: run agent-desk web on, or agent-desk issue view 64" })).toBeDefined()
+    text: "The web page isn't running. Run agent-desk web on, or agent-desk issue view 64" })).toBeDefined()
   await ui.press({ key: 'open-pr-61' })
   expect(await ui.find({ type: 'Text',
-    text: "The web page isn't running: run agent-desk web on, or agent-desk review view 61" })).toBeDefined()
+    text: "The web page isn't running. Run agent-desk web on, or agent-desk review view 61" })).toBeDefined()
   expect(commands).toEqual([PROBE, PROBE])
   await ui.unmount()
 })

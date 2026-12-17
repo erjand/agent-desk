@@ -2,6 +2,7 @@
 session of its own with child processes, as Claude Code runs it, while a background task it started earlier runs, and
 `agent-desk stop-command` must end the call's processes alone and leave the run going."""
 
+import contextlib
 import json
 import os
 import shlex
@@ -115,6 +116,93 @@ class StopCommandTest(unittest.TestCase):
                     f"echo '{event(type='user', message={'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_1'}]})}'\n"
                     f"echo '{event(type='result', subtype='success', is_error=False)}'")
 
+    def waiting_codex_call(self, command=COMMAND):
+        """
+        A codex that starts a background task in a session of its own, then waits on a command whose shell shares the
+        CLI's session, with its output in a file. Once the command ends it writes its status and reports the result.
+        """
+        shown = shlex.join(["/bin/bash", "-lc", command])
+        start = event(type="item.started", item={"type": "command_execution", "id": "item_1", "command": shown})
+        complete = event(type="item.completed", item={"type": "command_execution", "id": "item_1", "exit_code": 143})
+        self.claude(f"echo {shlex.quote(event(type='thread.started', thread_id=SESSION))}\n"
+                    f"echo {shlex.quote(start)}\n"
+                    f'setsid sleep 302 >/dev/null 2>&1 & echo $! >"{self.pids / "task"}"\n'
+                    f'{shlex.join(["/bin/bash", "-c", command])} >"{self.output}" 2>&1 &\n'
+                    f'call=$!\necho $call >"{self.pids / "leader"}"\n'
+                    f'wait $call\necho $? >"{self.status}"\n'
+                    f"echo {shlex.quote(complete)}\n"
+                    f"echo {shlex.quote(event(type='turn.completed'))}")
+
+    def sleeps(self, mark):
+        """The pids of the live `sleep` processes whose duration ends in mark."""
+        return [pid for pid, one in run_stop.processes().items()
+                if one["name"] == "sleep" and one["argv"][-1:] and one["argv"][-1].endswith(mark)]
+
+    def end_sleeps(self, mark):
+        """Ends the sleeps a failed stop left, and those a shell starts as each one ends."""
+        while pids := self.sleeps(mark):
+            for pid in pids:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+            time.sleep(0.05)
+
+    def stop_once_sleeping(self, command, mark, codex):
+        """Runs command as the waiting call, stops it once its first sleep runs, and returns the run's answer."""
+        self.addCleanup(self.end_sleeps, mark)
+        (self.waiting_codex_call if codex else self.waiting_call)(command)
+        run = self.start(codex=codex)
+        leader = self.wait_for(self.pids / "leader")
+        for _ in range(200):
+            if self.sleeps(mark):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the call's command never started its sleep")
+        said = run_stop.ask(RUN, wait=10)
+        self.assertEqual(self.sleeps(mark), [], f"the stop left a process running: {said}")
+        self.assertFalse(alive(leader))
+        out, err = run.communicate(timeout=20)
+        self.assertEqual(run.returncode, 0, (out, err))
+        return said
+
+    def check_a_process_started_after_term(self, codex):
+        # The shell outlives TERM and starts a child that ignores it. The stop ends sleep 311, and only then does the
+        # shell start sleep 312, so the stop always finds sleep 312 later than the child that ignores TERM.
+        mark = f".{os.getpid()}"
+        said = self.stop_once_sleeping(f"trap true TERM; sleep 310{mark} & wait; trap '' TERM; sleep 313{mark} & "
+                                       f"trap true TERM; sleep 311{mark}; sleep 312{mark}", mark, codex)
+        self.assertIn(", ending sleep ×3, bash, and killed sleep, which outlived TERM.", said["text"])
+
+    def test_a_process_started_after_term_ends_while_a_child_ignores_term(self):
+        self.check_a_process_started_after_term(codex=False)
+
+    def test_codex_ends_a_process_started_after_term_while_a_child_ignores_term(self):
+        self.check_a_process_started_after_term(codex=True)
+
+    def check_a_process_started_after_the_shell_ended(self, codex):
+        # TERM ends the shell and sleep 310, and the shell's child bash outlives both and starts sleep 311.
+        mark = f".{os.getpid()}"
+        said = self.stop_once_sleeping(f'bash -c "trap true TERM; sleep 310{mark}; sleep 311{mark}; true" & wait', mark, codex)
+        self.assertEqual(sorted(said["ended"]), ["bash", "bash", "sleep", "sleep"], said)
+
+    def test_a_process_started_after_the_shell_ended_ends(self):
+        self.check_a_process_started_after_the_shell_ended(codex=False)
+
+    def test_codex_ends_a_process_started_after_the_shell_ended(self):
+        self.check_a_process_started_after_the_shell_ended(codex=True)
+
+    def check_a_running_subshell(self, codex):
+        # Bash forks the subshell without an exec, so it has the same arguments as the command's shell.
+        mark = f".{os.getpid()}"
+        said = self.stop_once_sleeping(f"(sleep 310{mark}; true) & wait", mark, codex)
+        self.assertEqual(sorted(said["ended"]), ["bash", "bash", "sleep"], said)
+
+    def test_a_command_with_a_running_subshell_ends(self):
+        self.check_a_running_subshell(codex=False)
+
+    def test_codex_ends_a_command_with_a_running_subshell(self):
+        self.check_a_running_subshell(codex=True)
+
     def children(self, leader):
         found = Path(f"/proc/{leader}/task/{leader}/children")
         for _ in range(100):
@@ -157,17 +245,7 @@ class StopCommandTest(unittest.TestCase):
         self.assertEqual(int(self.status.read_text()), 137)
 
     def test_codex_stops_the_matching_shell_with_children_and_keeps_the_cli_and_other_tasks(self):
-        command = shlex.join(["/bin/bash", "-lc", COMMAND])
-        start = event(type="item.started", item={"type": "command_execution", "id": "item_1", "command": command})
-        complete = event(type="item.completed", item={"type": "command_execution", "id": "item_1", "exit_code": 143})
-        self.claude(f"echo {shlex.quote(event(type='thread.started', thread_id=SESSION))}\n"
-                    f"echo {shlex.quote(start)}\n"
-                    f'setsid sleep 302 >/dev/null 2>&1 & echo $! >"{self.pids / "task"}"\n'
-                    f'{shlex.join(["/bin/bash", "-c", COMMAND])} >"{self.output}" 2>&1 &\n'
-                    f'call=$!\necho $call >"{self.pids / "leader"}"\n'
-                    f'wait $call\necho $? >"{self.status}"\n'
-                    f"echo {shlex.quote(complete)}\n"
-                    f"echo {shlex.quote(event(type='turn.completed'))}")
+        self.waiting_codex_call()
         run = self.start(codex=True)
         task = self.wait_for(self.pids / "task")
         leader = self.wait_for(self.pids / "leader")
@@ -256,6 +334,18 @@ class StopCommandArgsTest(unittest.TestCase):
         table = {pid: {"pid": pid, "ppid": 10, "start": 100, "argv": ["sleep", "300"]} for pid in (11, 12)}
         with mock.patch.object(run_stop, "uptime", return_value=102):
             self.assertIsNone(run_stop.codex_shell(table, 10, (), "/bin/bash -lc 'sleep 300'", 2))
+
+    def test_codex_picks_the_parent_of_forks_and_rejects_two_shells_that_each_have_one(self):
+        for argv, command in ((["/bin/bash", "-c", "(sleep 300; true) & wait"], "(sleep 300; true) & wait"),
+                              (["python3", "serve.py"], "python3 serve.py")):
+            with self.subTest(command), mock.patch.object(run_stop, "uptime", return_value=102):
+                shown = shlex.join(["/bin/bash", "-lc", command])
+                table = {pid: {"pid": pid, "ppid": ppid, "start": 100, "argv": argv}
+                         for pid, ppid in ((13, 11), (11, 10), (14, 13))}
+                self.assertEqual(run_stop.codex_shell(table, 10, (), shown, 2), table[11])
+                table.update({pid: {"pid": pid, "ppid": ppid, "start": 100, "argv": argv}
+                              for pid, ppid in ((12, 10), (15, 12))})
+                self.assertIsNone(run_stop.codex_shell(table, 10, (), shown, 2))
 
     def test_a_stop_line_joins_the_agent_log_in_plain(self):
         beats = [json.dumps({"type": "stop", "timestamp": "2026-11-21T10:00:00Z", "text": "The user stopped it."})]

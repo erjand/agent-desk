@@ -5,8 +5,6 @@
 # lib/pushes.py says when it retries and when it stops.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 pushes_main() {
     source "$(dirname "$0")/common.sh"
     cd "$main"

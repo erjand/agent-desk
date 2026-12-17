@@ -10,10 +10,7 @@ the web server, and each pane read and write it at once. These rules hold for ev
   accepted by `--add-label`, `--remove-label`, and `--label` and move or match the state. `--json status` prints it,
   while `state` prints OPEN, CLOSED, or MERGED as gh does.
 - Each project keeps one start order of its issues that are queued or waiting, in `items.rank`, which the dispatcher
-  starts fresh starts and hands serial slots by. An issue joins the end when it enters either state, keeps its place
-  as it moves between them, and leaves the order when it moves to any other state. `Store.move` moves one up, down,
-  to the top, or to the bottom, with a `queue-moved` event, and `Store.sort_order` sorts the whole order with a
-  `queue-sorted` one. `--json position` prints an issue's place, from 1, or null outside it.
+  starts fresh starts and hands serial slots by, as `lib/store_order.py` describes.
 - Each project keeps one list order of its issues apart from the start order, in `items.list_rank`, which the board
   lists Open, Blocked, Needs Design, Backlog, and Ideas in, as `lib/store_list.py` describes.
 - Every write goes through `Store.write`, which opens with BEGIN IMMEDIATE and appends its `events` rows in the same
@@ -49,11 +46,10 @@ the web server, and each pane read and write it at once. These rules hold for ev
   `comment-answered` event whose `added` names the comment's event, in the transaction that asks for the run, so
   after a restart it answers the comments since the last one.
 
-`Store` inherits its import, branch and check, run, GPU call, delete, board, and list order methods from
+`Store` inherits its import, branch and check, run, GPU call, delete, board, list order, and start order methods from
 `lib/store_import.py`, `lib/store_checks.py`, `lib/store_runs.py`, `lib/store_gpu.py`, `lib/store_delete.py`,
-`lib/store_board.py`, and `lib/store_list.py`. The
-migrations, status values, and time format live in `lib/store_schema.py`, whose names this module imports back, so
-every caller reads them from `store`.
+`lib/store_board.py`, `lib/store_list.py`, and `lib/store_order.py`. The migrations, status values, and time format
+live in `lib/store_schema.py`, whose names this module imports back, so every caller reads them from `store`.
 """
 
 import fcntl
@@ -74,12 +70,13 @@ from store_board import BoardMixin, mergeable_of, outer_state
 from store_checks import ChecksMixin
 from store_delete import DeleteMixin
 from store_gpu import GpuMixin
-from start_order import sorted_order
 from store_import import ImportMixin
 from store_list import ListOrderMixin
+from store_order import StartOrderMixin
 from store_runs import FAILED_SECONDS, RunsMixin  # noqa: F401
 from store_schema import (CHECK_FAILURES, GPU_SCHEMA, LINK_KINDS, MIGRATIONS, ORDER_STATES,  # noqa: F401
-                          RANK_SCHEMA, SCHEMA_VERSION, STATUS_LABELS, STATUSES, StoreError, epoch_of, store_time)
+                          RANK_SCHEMA, SCHEMA_VERSION, STATUS_LABELS, STATUSES, MissingItem, StoreError, epoch_of,
+                          store_time)
 
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "agent-desk"
 DATABASE = STATE / "desk.sqlite"
@@ -90,16 +87,20 @@ LIVE = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "agent-desk
 CHECKOUT = Path(__file__).resolve().parents[1]
 PROJECTS = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agent-desk" / "projects"
 BUSY_MS = 5000
+# The seconds `retry_busy` waits before each try after the first, on top of each try's busy timeout.
+RETRY_WAITS = (1, 2, 4)
 
 ISSUE_FIELDS = ("number", "kind", "title", "body", "state", "status", "stateReason", "author", "labels", "comments",
                 "createdAt", "updatedAt", "closedAt", "parent", "subIssues", "blockedBy", "blocking", "position",
-                "duplicateOf")
+                "duplicateOf", "pictures")
 REVIEW_FIELDS = ISSUE_FIELDS + ("headRefName", "baseRefName", "headRefOid", "isDraft", "mergeCommit", "mergedAt",
                                 "closingIssuesReferences", "checks", "mergeable", "additions", "deletions",
                                 "changedFiles")
 # A mention that sends the agent to work, as lib/import_github.py and web/review.ts read one. A comment sent to the
 # agent without one gets `@agent ` put in front.
 MENTION = re.compile(r"(?<![\w/])@agent\b")
+# The word in a search that says where to look, as GitHub's search reads it: `in:title`, `in:body`, or both with a comma.
+SEARCH_IN = re.compile(r"(?:^|\s+)in:((?:title|body)(?:,(?:title|body))*)(?!\S)", re.IGNORECASE)
 
 
 def project_key(repo):
@@ -112,6 +113,27 @@ def now():
     return store_time(time.time())
 
 
+def busy(error):
+    """Whether `error` is SQLite saying another connection holds the lock, after the busy timeout ran out."""
+    message = str(error).lower()
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in message or "busy" in message)
+
+
+def retry_busy(fn):
+    """
+    Calls `fn` and returns what it returns. When it raises an error that `busy` matches, calls it again after each of
+    the waits in RETRY_WAITS, and raises the last error once they run out. Any other error it raises at once.
+    """
+    for wait in RETRY_WAITS:
+        try:
+            return fn()
+        except sqlite3.OperationalError as error:
+            if not busy(error):
+                raise
+        time.sleep(wait)
+    return fn()
+
+
 def author():
     """Who is writing: a run's agent, the desk's own scripts, or the user."""
     if os.environ.get("AGENT_DESK_RUN"):
@@ -120,6 +142,14 @@ def author():
 
 
 SIGNATURE = re.compile(r"\n*<sub>Posted by agent-desk[^\n]*</sub>\s*(?:<!-- agent-desk -->\s*)?\Z")
+
+
+def search_parts(search):
+    """The text a search looks for, and which of `title` and `body` it looks in: both, unless `in:` words name one."""
+    fields = {name for names in SEARCH_IN.findall(search) for name in names.lower().split(",")}
+    if not fields:
+        return search, ["title", "body"]
+    return SEARCH_IN.sub("", search).strip(), sorted(fields)
 
 
 def with_edit_note(body, line):
@@ -173,7 +203,7 @@ def make_private(folder):
         folder.chmod(0o700)
 
 
-class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMixin, ListOrderMixin):
+class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMixin, ListOrderMixin, StartOrderMixin):
     """
     One connection to the database. Reads call the query methods directly; every write runs inside `write`. A store
     opened with `read_only` opens the file read-only and never creates, migrates, or writes it, and reads a database
@@ -311,7 +341,7 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
     def _row(self, project, number, kind=None):
         row = self.db.execute("SELECT * FROM items WHERE project = ? AND number = ?", (project, number)).fetchone()
         if row is None or (kind and row["kind"] != kind):
-            raise StoreError(f"{project} has no {kind or 'item'} #{number}.")
+            raise MissingItem(f"{project} has no {kind or 'item'} #{number}.")
         return row
 
     def _labels(self, project, number):
@@ -366,7 +396,8 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
             "subIssues": self._linked(project, number, "parent", outward=False),
             "blockedBy": self._linked(project, number, "blocks", outward=False),
             "blocking": self._linked(project, number, "blocks", outward=True),
-            "position": self.position(project, number) if row["state"] in ORDER_STATES else None,
+            "position": self.position(project, number) if row["state"] in ORDER_STATES or (
+                self.version >= RANK_SCHEMA and row["rank"] is not None) else None,
         }
         if review is not None:
             branch = self.branch(project, review["branch"])
@@ -388,7 +419,8 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
         """
         The issues or reviews that match every filter, newest first, as `item` shapes them. `head` matches a review's
         branch whole, and `head_prefix` its start. `since` keeps the items created at or after a time as the store
-        writes it, or a date, and `merged_since` the reviews merged at or after one.
+        writes it, or a date, and `merged_since` the reviews merged at or after one. `search` keeps the items with its
+        text in the title or the body, or only where its `in:title` or `in:body` says.
         """
         where, values = ["items.project = ?", "items.kind = ?"], [project, kind]
         for label in labels:
@@ -408,9 +440,9 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
         elif state == "merged":
             where.append("reviews.merged_sha IS NOT NULL")
         if search:
-            where.append("(items.title LIKE ? ESCAPE '\\' OR items.body LIKE ? ESCAPE '\\')")
-            pattern = "%" + re.sub(r"([%_\\])", r"\\\1", search) + "%"
-            values += [pattern, pattern]
+            text, fields = search_parts(search)
+            where.append("(" + " OR ".join(f"items.{field} LIKE ? ESCAPE '\\'" for field in fields) + ")")
+            values += ["%" + re.sub(r"([%_\\])", r"\\\1", text) + "%"] * len(fields)
         if head:
             where.append("reviews.branch = ?")
             values.append(head)
@@ -431,24 +463,6 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
             f" AND reviews.number = items.number WHERE {' AND '.join(where)} ORDER BY items.number DESC LIMIT ?",
             (*values, limit)).fetchall()
         return [self.item(project, row["number"]) for row in rows]
-
-    def order(self, project):
-        """
-        A project's queued and waiting issues in their start order, first first, each with its number, title, and
-        status. An issue that holds no rank yet, as one restored from a backup, follows the ranked ones by number, and
-        a read-only store on a database older than the ranks lists them all by number.
-        """
-        ranked = "rank IS NULL, rank, " if self.version >= RANK_SCHEMA else ""
-        rows = self.db.execute(
-            "SELECT number, title, state FROM items WHERE project = ? AND kind = 'issue' AND state IN"
-            f" ({', '.join('?' * len(ORDER_STATES))}) ORDER BY {ranked}number",
-            (project, *ORDER_STATES)).fetchall()
-        return [{"number": row["number"], "title": row["title"], "status": row["state"]} for row in rows]
-
-    def position(self, project, number):
-        """An issue's place in its project's start order, from 1, or None when it isn't queued or waiting."""
-        numbers = [one["number"] for one in self.order(project)]
-        return numbers.index(number) + 1 if number in numbers else None
 
     def state_before(self, project, number, state):
         """The state an item had when it last moved to `state`, or None when it never moved there."""
@@ -578,32 +592,9 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
         self.db.execute("UPDATE items SET state = ?, state_reason = ?, closed_at = ?, updated_at = ?"
                         " WHERE project = ? AND number = ?",
                         (state, reason if state == "closed" else None, closed, now(), project, number))
-        if state in ORDER_STATES and (row["state"] not in ORDER_STATES or row["rank"] is None):
-            self.db.execute("UPDATE items SET rank = ? WHERE project = ? AND number = ?",
-                            (self._last_rank(project) + 1, project, number))
-        elif state not in ORDER_STATES and row["rank"] is not None:
-            self.db.execute("UPDATE items SET rank = NULL WHERE project = ? AND number = ?", (project, number))
+        self._sync_place(project, number)
         self._list_top(project, number)
         self._event(project, number, "state-changed", state=state, was=row["state"], reason=reason)
-
-    def _last_rank(self, project):
-        """The highest rank in a project's start order, or 0 when it is empty."""
-        return self.db.execute("SELECT COALESCE(MAX(rank), 0) FROM items WHERE project = ?", (project,)).fetchone()[0]
-
-    def _settle_order(self, project):
-        """
-        Gives each queued or waiting issue without a rank a place at the end of its project's order, by number, and
-        takes the rank off every issue in another state, as after an import or a restore wrote states directly.
-        """
-        self.db.execute(f"UPDATE items SET rank = NULL WHERE project = ? AND rank IS NOT NULL AND state NOT IN"
-                        f" ({', '.join('?' * len(ORDER_STATES))})", (project, *ORDER_STATES))
-        unranked = self.db.execute(
-            f"SELECT number FROM items WHERE project = ? AND kind = 'issue' AND rank IS NULL AND state IN"
-            f" ({', '.join('?' * len(ORDER_STATES))}) ORDER BY number", (project, *ORDER_STATES)).fetchall()
-        last = self._last_rank(project)
-        for place, row in enumerate(unranked, start=last + 1):
-            self.db.execute("UPDATE items SET rank = ? WHERE project = ? AND number = ?",
-                            (place, project, row["number"]))
 
     def _label(self, project, number, name, add):
         """Adds or removes a label. A label that named a workflow state on GitHub moves the state instead."""
@@ -625,9 +616,40 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
                 self._list_top(project, number)
             self._event(project, number, "label-added" if add else "label-removed", label=name)
 
+    def _issue(self, project, number):
+        """Refuses `number` when it isn't one of the project's issues: when there is no such item, or it's a review."""
+        row = self.db.execute("SELECT kind FROM items WHERE project = ? AND number = ?", (project, number)).fetchone()
+        if row is None or row["kind"] != "issue":
+            raise StoreError(f"#{number} isn't an issue in {project}.")
+
+    def _sound(self, project, from_number, to_number, kind):
+        """
+        Refuses a `blocks` or `parent` link that would knot the dependency tree: one whose ends aren't both issues, an
+        issue blocking itself or being its own parent, or a parent that sits under the issue among its sub-issues.
+        Cycles of blockers between different issues pass, since the start order sorts them by number.
+        """
+        for number in (from_number, to_number):
+            self._issue(project, number)
+        if kind == "blocks" and from_number == to_number:
+            raise StoreError(f"#{to_number} can't block itself.")
+        if kind == "parent" and from_number == to_number:
+            raise StoreError(f"#{from_number} can't be its own parent.")
+        if kind == "parent":
+            seen, at = set(), to_number
+            while at is not None and at not in seen:
+                if at == from_number:
+                    raise StoreError(f"#{to_number} is under #{from_number} among its sub-issues, so making it the"
+                                     " parent would make a loop.")
+                seen.add(at)
+                row = self.db.execute("SELECT to_number FROM links WHERE project = ? AND from_number = ?"
+                                      " AND kind = 'parent'", (project, at)).fetchone()
+                at = row["to_number"] if row else None
+
     def _link(self, project, from_number, to_number, kind, add=True):
         if kind not in LINK_KINDS:
             raise StoreError(f"{kind} isn't a link; the links are {', '.join(LINK_KINDS)}.")
+        if add and kind in ("blocks", "parent"):
+            self._sound(project, from_number, to_number, kind)
         if add:
             self._row(project, from_number)
             self._row(project, to_number)
@@ -709,70 +731,10 @@ class Store(ImportMixin, ChecksMixin, RunsMixin, GpuMixin, DeleteMixin, BoardMix
         with self.write():
             self._set_state(project, number, state, reason)
 
-    def move(self, project, number, where):
-        """
-        Moves a queued or waiting issue in its project's start order, `up` one place, `down` one place, to the `top` or
-        the `bottom`, or to a place given as a number from 1, with a `queue-moved` event naming its places before and
-        after, and returns its place, from 1. A place past the end moves it last. A move past either end, or to the
-        place it holds, leaves the order as it is and writes nothing. Raises StoreError for an issue in any other state.
-        """
-        place = isinstance(where, int) and not isinstance(where, bool)
-        if place and where < 1:
-            raise StoreError(f"{where} isn't a place; the start order's places count from 1.")
-        if not place and where not in ("up", "down", "top", "bottom"):
-            raise StoreError(f"{where} isn't a move; the moves are up, down, top, bottom, and a place from 1.")
-        with self.write():
-            row = self._row(project, number, "issue")
-            if row["state"] not in ORDER_STATES:
-                raise StoreError(f"#{number} is {row['state']}, and only a queued or waiting issue has a place in the "
-                                 "start order.")
-            self._settle_order(project)
-            numbers = [one["number"] for one in self.order(project)]
-            was = numbers.index(number)
-            to = min(where, len(numbers)) - 1 if place else \
-                {"up": max(was - 1, 0), "down": min(was + 1, len(numbers) - 1), "top": 0,
-                 "bottom": len(numbers) - 1}[where]
-            if to == was:
-                return was + 1
-            numbers.insert(to, numbers.pop(was))
-            for place, one in enumerate(numbers, start=1):
-                self.db.execute("UPDATE items SET rank = ? WHERE project = ? AND number = ?", (place, project, one))
-            self._event(project, number, "queue-moved", to=to + 1, was=was + 1)
-        return to + 1
-
-    def sort_order(self, project):
-        """
-        Rewrites a project's start order into lib/start_order.py's sorted order, the issues that can start now first,
-        with one `queue-sorted` event naming the order before and after, and returns whether the order changed. An
-        order already sorted writes nothing.
-        """
-        with self.write():
-            self._settle_order(project)
-            was = [one["number"] for one in self.order(project)]
-            queue = [{"number": number, "labels": [{"name": name} for name in self._labels(project, number)]}
-                     for number in was]
-            rows = self.db.execute(
-                "SELECT links.to_number, links.from_number FROM links JOIN items ON items.project = links.project"
-                " AND items.number = links.from_number WHERE links.project = ? AND links.kind = 'blocks'"
-                " AND items.state != 'closed'", (project,)).fetchall()
-            blockers = {}
-            for row in rows:
-                blockers.setdefault(row["to_number"], set()).add(row["from_number"])
-            working = [{"number": row["number"], "status": "in-progress",
-                        "labels": [{"name": name} for name in self._labels(project, row["number"])]}
-                       for row in self.db.execute("SELECT number FROM items WHERE project = ? AND kind = 'issue'"
-                                                  " AND state = 'in-progress'", (project,)).fetchall()]
-            numbers = sorted_order(queue, blockers, working)
-            if numbers == was:
-                return False
-            for place, one in enumerate(numbers, start=1):
-                self.db.execute("UPDATE items SET rank = ? WHERE project = ? AND number = ?", (place, project, one))
-            self._event(project, None, "queue-sorted", order=numbers, was=was)
-        return True
-
     def link(self, project, from_number, to_number, kind, add=True):
         """Joins two items: a `parent` link from a sub-issue to its one parent, a `blocks` link from a blocker to what
-        it blocks, a `fixes` link from a review to an issue its merge closes, or a `duplicate` link to one original."""
+        it blocks, a `fixes` link from a review to an issue its merge closes, or a `duplicate` link to one original.
+        It refuses a `parent` or `blocks` link that `_sound` finds would knot the dependency tree."""
         with self.write():
             self._link(project, from_number, to_number, kind, add)
 

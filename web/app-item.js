@@ -1,12 +1,13 @@
-// A card's row in the list, and the search bar's Detailed button that switches every row between two views. Compact
-// draws a row on one line. Detailed moves its labels, run kind, and note to a second line under its title, which
-// app.css lays out from the `detailed` class on the list, so a row's markup stays the same in both views.
+// A card's row in the list, apart from Merging's, which app-merging.js draws, and the search bar's Detailed button that
+// switches every row between two views. Compact draws a row on one line. Detailed moves its labels, run kind, and note
+// to a second line under its title, which app.css lays out from the `detailed` class on the list, so a row's markup
+// stays the same in both views.
 import { html } from './vendor/preact-htm.js'
 import { dragClass, dragProps } from './app-drag.js'
 import { Chip, Icon, iconOf, labelNamed, Numbers, tagsOf } from './app-parts.js'
 import { age, draw, pickDetailTab, remember, select, ui } from './app-state.js'
 
-export const DETAILED_TITLE = 'Show or hide a second line under each card for its labels, run kind, and note'
+export const DETAILED_TITLE = 'Show or hide a second line under the cards, with their labels, run kind, and note'
 
 /** Switches the list between Compact and Detailed, and remembers the choice in this browser. */
 export function toggleDetailed() {
@@ -32,11 +33,10 @@ function timeOf(card) {
 export function Item({ card, selected }) {
   const [icon, tone] = iconOf(card)
   // A note, such as `checks failed` or `waiting on #295`, sits in a column of its own before the time; one that names
-  // a label shows as that label. A review the merge queue stopped on, and a run that stalls, draw the note in the
-  // warning tone.
+  // a label shows as that label. A run that stalls draws the
+  // note in the warning tone.
   const note = noteOf(card)
-  const warn = (card.stage === 'merging' && card.state === 'stopped') || card.stalled
-  const noteClass = warn ? 'note warning' : 'note'
+  const noteClass = card.stalled ? 'note warning' : 'note'
   const classes = ['item', selected ? 'selected' : '', dragClass(card)].filter(Boolean).join(' ')
   // Working names the run's kind, such as `fix` or `check`, but not `agent`, which most of them are.
   const runner = card.runner !== 'agent' ? card.runner : undefined
@@ -64,7 +64,7 @@ export function Item({ card, selected }) {
  * A parent issue's sub-issue progress beside its title, as GitHub draws it: a ring that fills as its sub-issues close,
  * and how many are done. Clicking it opens the card's Dependencies tab.
  */
-function SubsBadge({ card }) {
+export function SubsBadge({ card }) {
   const { done, total } = card.subs
   const turn = 2 * Math.PI * 5
   return html`<button type="button" class=${done === total ? 'subs-badge done' : 'subs-badge'}

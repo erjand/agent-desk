@@ -1,5 +1,5 @@
-// Dragging an issue's card within its group: in Queued, which changes the order its project's queued and waiting
-// issues start in, and in Open, Blocked, Needs Design, Backlog, and Ideas, which changes its project's list order. A
+// Dragging a card within its group: in Merging, which changes the order its project's reviews merge in, in Queued,
+// which changes the order its project's queued and waiting issues start in, and in Open, Blocked, Needs Design, Backlog, and Ideas, which changes its project's list order. A
 // card that offers Move Up or Move Down drags by its row once the pointer, pressed on it, moves a few pixels. While it
 // drags, a line on the card under the pointer shows where it lands among its own project's issues in its group, and
 // releasing the pointer posts one move, which the server makes at once and the store keeps: /api/place with the place
@@ -29,17 +29,19 @@ let swallow = false
 // The animation frame that scrolls the list while the pointer sits at its edge.
 let edgeFrame = null
 
-/** Whether a card stands for a queued or waiting issue, which has a place in its project's start order. */
+/** Whether a card stands for an issue with a place in its project's start order: a queued or waiting one, or one
+ * whose follow-up or discussion waits. */
 export function inStartOrder(card) {
-  return card.stage === 'queued' && /^(queued|waiting)-/.test(card.key)
+  return card.stage === 'queued' && /^(queued|waiting|asked)-/.test(card.key)
 }
 
-// The prefix of the row key of an issue with a place in its project's list order, by the group its card shows in.
-// Blocked's waits on a stacked PR's base take keys of their own, and hold no place.
-const LIST_KEYS = { open: 'next-', blocked: 'blocked-', design: 'decide-', backlog: 'backlog-', idea: 'idea-' }
+// The prefix of the row key of a card with a place in its group's order: a review in its project's merge queue, or an
+// issue in its list order.
+// Blocked's waits on a stacked PR's base, and reviews the merge queue set aside, take keys of their own and hold none.
+const LIST_KEYS = { merging: 'merging-', open: 'next-', blocked: 'blocked-', design: 'decide-', backlog: 'backlog-', idea: 'idea-' }
 
-/** Whether a card stands for an issue with a place in the list order: one in Open, Blocked, Needs Design, Backlog, or
- * Ideas. */
+/** Whether a card moves beside others of its group: a review in Merging, or an issue in Open, Blocked, Needs Design,
+ * Backlog, or Ideas. */
 export function inListOrder(card) {
   return Object.hasOwn(LIST_KEYS, card.stage) && String(card.key).startsWith(LIST_KEYS[card.stage])
 }
@@ -102,7 +104,7 @@ function dropOver(x, y) {
   }
   const box = row.getBoundingClientRect()
   const at = dropAt(cards, dragged, target, y > box.top + box.height / 2)
-  return at && { ...at, number: target.number }
+  return at && { ...at, number: target.stage === 'merging' ? target.pr : target.number }
 }
 
 /** Moves the line to where a drop at the pointer's last place would land, and draws the list when it moved. */

@@ -6,8 +6,9 @@
 // /agent-desk:resource-report with the figures the view shows. Esc, its close button, or picking a card closes it.
 import { html } from './vendor/preact-htm.js'
 import { sendChat } from './app-chat.js'
-import { Chip } from './app-parts.js'
+import { Chip, CloseButton } from './app-parts.js'
 import { draw, itemHref, listedCard, toggleSide, ui } from './app-state.js'
+import { clockOf } from './app-usage.js'
 
 // How often the view reads the machine again while it shows, in milliseconds.
 export const RESOURCES_MS = 10_000
@@ -17,16 +18,16 @@ const AUDIT_SKILL = '/agent-desk:resource-report'
 const FIGURES = new Set(['Memory', 'Claimed', 'Swap', 'CPU'])
 // The tips of the runs table's headings.
 const UNIT_TIPS = {
-  Memory: 'Memory the unit holds, counting file cache the kernel can take back. A claim compares against the memory '
-    + 'the run\'s programs allocated themselves (anonymous memory), so a run can show more here than its claim takes up',
-  Claimed: 'The memory each run\'s claim counts for now. Hover a figure for what it claimed at start and what it holds '
+  Memory: 'Memory the unit holds, including file cache the kernel can take back. A claim is compared with the memory the '
+    + 'run\'s programs allocated themselves (anonymous memory), so a run can show more here than its claim',
+  Claimed: 'The memory a run\'s claim counts for now. Hover a figure for what it claimed at start and what it holds '
     + 'back',
 }
 
 let timer = null
 
 /** Reads /api/resources into the view, keeping its last reading with the error when a read fails. */
-export async function readResources() {
+async function readResources() {
   const view = ui.resources
   try {
     const res = await fetch('/api/resources')
@@ -111,12 +112,12 @@ export function memoryFacts(memory) {
     ['Total', sizeOf(memory.total), 'The memory this machine has', null],
     ['Free', sizeOf(memory.free), 'Memory the kernel can hand out now without swapping, as MemAvailable reads', null],
     ['Kept for you', sizeOf(memory.reserve),
-      'Free memory the dispatcher leaves you: it starts a run only when the run fits on top of this', null],
+      'Free memory the dispatcher leaves for you. It starts a run only when the run fits on top of this', null],
     ['Free for runs', sizeOf(spare), 'Free memory above what the dispatcher keeps for you', null],
-    ['Claimed by runs', sizeOf(claimed), 'Memory running runs claimed and haven\'t taken up yet. A run claims what it '
-      + 'needs when it starts, and its claim shrinks once it passes its settle time', null],
-    ['Free after claims', sizeOf(afterClaims), 'Free memory less what running runs claimed, the free figure a waiting '
-      + 'run\'s reason gives: a run starts once this covers its need and what the dispatcher keeps for you', null],
+    ['Claimed by runs', sizeOf(claimed), 'Memory that running runs claimed but haven\'t used yet. A run claims what it '
+      + 'needs when it starts. Its claim shrinks once it passes its settle time', null],
+    ['Free after claims', sizeOf(afterClaims), 'Free memory minus what running runs claimed. A waiting run\'s reason quotes '
+      + 'this figure. A run starts once this covers its need plus what the dispatcher keeps for you', null],
     ['Swap free', memory.swapTotal > 0 ? sizeOf(memory.swapFree) : 'no swap', 'Swap the kernel can still move memory to',
       memory.swapTotal > 0 ? `of ${sizeOf(memory.swapTotal)}` : null],
   ]
@@ -163,7 +164,7 @@ export function claimTip(claim) {
 }
 
 /** The agent-desk units at work, each with its kind, project, target, usage, and memory claim. */
-export function unitRows(units) {
+function unitRows(units) {
   return units.map(one => html`<tr key=${one.unit}>
     <td class="res-kind" title=${one.description || one.unit}>${one.kind}</td>
     <td><${Target} one=${one} /></td>
@@ -193,11 +194,21 @@ function appRows(apps) {
   </tr>`)
 }
 
-/** When the view last read the machine, as the local time of day with seconds. */
+/** When the view last read the machine, as the header's Updated stamp shows a board: local hours and minutes with the
+ * offset from UTC, such as 09:50 -0700. */
+export function updatedAt(stamp) {
+  const at = new Date(stamp)
+  if (Number.isNaN(at.getTime())) return ''
+  const pad = n => String(n).padStart(2, '0')
+  const offset = -at.getTimezoneOffset()
+  const zone = `${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}${pad(Math.abs(offset) % 60)}`
+  return `${pad(at.getHours())}:${pad(at.getMinutes())} ${zone}`
+}
+
+/** When the view last read the machine, as the local time of day in 24 hours, such as 09:28; empty for no date. */
 function readAt(stamp) {
   const at = new Date(stamp)
-  return Number.isNaN(at.getTime()) ? '' : at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit',
-    second: '2-digit' })
+  return Number.isNaN(at.getTime()) ? '' : clockOf(at)
 }
 
 /**
@@ -218,7 +229,7 @@ export function auditMessage(data) {
   const claimed = memory.claimed === null || memory.claimed === undefined ? ''
     : `, ${sizeOf(memory.claimed)} claimed by running runs, ${sizeOf(Math.max(0, memory.free - memory.claimed))} free `
       + 'after claims'
-  const held = waiting.length === 0 ? 'The dispatcher holds no run for memory.'
+  const held = waiting.length === 0 ? 'No run is waiting for memory.'
     : ['Waiting for memory:', ...waiting.map(one => `- ${one.kind} ${one.label} in ${one.repo}${one.reason
       ? `: ${one.reason}` : ''}`)].join('\n')
   return `${AUDIT_SKILL} The Resources view read at ${readAt(data.at)}: ${sizeOf(memory.free)} of `
@@ -237,16 +248,9 @@ export function audit() {
 function AuditButton() {
   const busy = ui.chat.running || ui.chat.sending
   return html`<button type="button" disabled=${busy} onClick=${() => void audit()}
-    title=${busy ? 'Claude is still replying in the Chat; wait for the reply to end'
+    title=${busy ? 'Claude is still replying in the Chat. Wait for the reply to end'
       : `Open the Chat and run ${AUDIT_SKILL} on these figures, to see what could be freed`}>
     Audit with Claude</button>`
-}
-
-function CloseView() {
-  return html`<button type="button" class="close-detail" title="Close (Esc)" aria-label="Close"
-    onClick=${closeResources}>
-    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
-      stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button>`
 }
 
 /** The view in the panel. */
@@ -254,12 +258,12 @@ export function Resources() {
   const { data, error } = ui.resources
   return html`<article class="resources">
     <div class="gh-header">
-      <div class="gh-title"><h1>Resources</h1><div class="actions"><${AuditButton} /><${CloseView} />
-        </div></div>
-      <p class="muted res-at">${data ? `Read at ${readAt(data.at)}; reads again every ${RESOURCES_MS / 1000} seconds`
+      <div class="gh-title"><h1>Resources</h1><div class="actions"><${AuditButton} />
+        <${CloseButton} title="Close (Esc)" onClick=${closeResources} /></div></div>
+      <p class="muted res-at">${data ? `Updated ${updatedAt(data.at)}`
         : error ? '' : 'Reading the machine…'}</p>
     </div>
-    ${error ? html`<p class="notice error res-error" role="status">The machine couldn't be read: ${error}</p>` : null}
+    ${error ? html`<p class="notice error res-error" role="status">Couldn't read the machine's figures: ${error}</p>` : null}
     ${data ? html`
       <section class="res-section">
         <h2>Memory</h2>
@@ -268,9 +272,9 @@ export function Resources() {
           </div>`)}</dl>
       </section>
       <${Section} title="Agent-desk runs" empty="No agent-desk unit is running."
-        note="Each unit counts every process its run started." head=${['Kind', 'Works on', 'Memory', 'Claimed', 'Swap', 'CPU']}
+        note="A unit counts the processes its run started." head=${['Kind', 'Works on', 'Memory', 'Claimed', 'Swap', 'CPU']}
         tips=${UNIT_TIPS} rows=${unitRows(data.units)} />
-      <${Section} title="Waiting for memory" empty="The dispatcher holds no run for memory."
+      <${Section} title="Waiting for memory" empty="No run is waiting for memory."
         head=${['Kind', 'Works on', 'Waits for']} rows=${waitRows(data.waiting)} />
       <${Section} title="Everything else"
         note=${`The ${data.apps.reduce((sum, one) => sum + one.processes, 0)} processes outside agent-desk using the`

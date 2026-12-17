@@ -1,36 +1,42 @@
 // The agent-desk web page: draws the cards and runners server.ts streams over /api/events, and posts its buttons' and
 // keys' presses back. Every project's work shows as one card per issue, grouped by stage in a list, with the selected
 // card's issue, PR, and actions in a panel beside it. Preact draws it from `ui`, and draw() draws it again after any
-// change; Preact keeps whatever didn't change, so a redraw leaves scroll positions, open lists, and pictures alone.
-// The modules beside it draw the rest: app-state.js holds `ui` and what changes it, app-parts.js the chips, icons, and
-// labels, app-item.js each card's row and the Detailed button, app-header.js the header, app-detail.js the selected
-// card's panel, app-runners.js the Runners sidebar, app-github.js the GitHub sidebar, app-history.js the History
-// column, app-chat.js the Chat column, app-hovercard.js the hovercards, app-new-issue.js the New Issue form,
-// app-resources.js the Resources view, app-drag.js dragging a card to a new place in its group, app-order.js the
-// groups' Sort buttons, and app-help.js the keyboard shortcuts dialog.
+// change; Preact keeps whatever didn't change, so a redraw leaves scroll positions, open lists, and pictures alone. The
+// modules beside it draw the rest: app-state.js holds `ui` and what changes it, app-parts.js the chips, icons, and
+// labels, app-item.js each card's row and the Detailed button, app-merging.js Merging's rows, app-header.js the header,
+// app-detail.js the selected card's panel, app-runners.js the Runners sidebar, app-github.js the GitHub sidebar,
+// app-history.js the History column, app-chat.js the Chat column, app-hovercard.js the hovercards, app-new-issue.js the
+// New Issue form, app-resources.js the Resources view, app-drag.js dragging a card to a new place in its group,
+// app-order.js the groups' Sort buttons, app-anchor.js holding the list's rows still across a redraw, app-server.js the
+// web server's log and Restart, and app-help.js the keyboard shortcuts dialog.
 import { html, render } from './vendor/preact-htm.js'
 import { applyChat, Chat } from './app-chat.js'
 import { choreCard, choreId } from './app-chore.js'
-import { barHeight, Detail, LOG_MS, onDetailScroll, reviewKey, showTabTop } from './app-detail.js'
+import { barHeight, Detail, followsShownChecks, onDetailScroll, reviewKey, showTabTop } from './app-detail.js'
 import { GitHub } from './app-github.js'
 import { Help } from './app-help.js'
-import { History } from './app-history.js'
+import { History, toHistorySearch } from './app-history.js'
 import { hideHovercard, hoverRoot, onLinkOut, onLinkOver } from './app-hovercard.js'
 import { DetailedToggle, Item, noteOf } from './app-item.js'
 import { closeNewIssue, NewIssue, openNewIssue, showCreated } from './app-new-issue.js'
 import { Header, placeTip } from './app-header.js'
 import { GroupSort, SORTED } from './app-order.js'
 import { closeResources, Resources } from './app-resources.js'
+import { MergingItem } from './app-merging.js'
 import { followMark, markFileInView } from './app-review.js'
+import { holdList, listMarks, markOf, stuck } from './app-anchor.js'
+import { onServerState, ServerDialog } from './app-server.js'
 import { onUsageOutside } from './app-usage.js'
-import { Chip, chipWidth } from './app-parts.js'
+import { Chip, chipWidth, Toasts } from './app-parts.js'
 import { Runners } from './app-runners.js'
-import { act, clickedItem, closeDetail, deskOf, draw, drawWith, foldAll, hotkeyOf, itemHref, KEYS, pageItemOf, post,
-  press, ready, remember, rememberFolds, select, showRun, shownDesks, STAGE_NAMES, STAGES, toast, toggleSide, ui,
-  visit } from './app-state.js'
+import { act, clickedItem, closeDetail, deskOf, draw, drawWith, followsLog, foldAll, hotkeyOf, itemHref, KEYS, LOG_MS,
+  pageItemOf, post, press, ready, remember, rememberFolds, select, showRun, shownDesks, STAGE_NAMES, STAGES, toast,
+  toastSent, toggleSide, ui, visit } from './app-state.js'
 
 // The most characters of a note the list's note column makes room for; a longer note clips.
 const NOTE_CHARS = 40
+// How often Merging's timers redraw.
+const MERGE_TIMER_MS = 10_000
 
 const root = document.getElementById('app')
 let drawn = null
@@ -42,56 +48,14 @@ let foldMark = null
 // Whether the next draw shows the list from its top, as it does after every group folds.
 let listTop = false
 
-/**
- * Where the list's rows sit on screen: the row under the pointer first, then each one in view, top down. A stuck
- * heading stays put whatever moves above it, so it marks nothing.
- */
-function listMarks() {
+/** Where the list's rows sit, with the row under the pointer first, for holdList(). */
+function marksNow() {
   const list = root.querySelector('.list')
   if (list === null) {
     return []
   }
-  const view = list.getBoundingClientRect()
-  const shown = [...list.querySelectorAll('[data-key]')].filter(node => {
-    const box = node.getBoundingClientRect()
-    return box.bottom > view.top && box.top < view.bottom
-  })
   const hovered = pointer && document.elementFromPoint(pointer.x, pointer.y)?.closest('.list [data-key]')
-  return (hovered ? [hovered, ...shown.filter(node => node !== hovered)] : shown).filter(node => !stuck(node))
-    .map(markOf)
-}
-
-/** A list row's mark: its key, its group, and where it sits on screen. */
-function markOf(node) {
-  return { key: node.dataset.key, group: groupOf(node), top: node.getBoundingClientRect().top }
-}
-
-/** Whether a list row is a group's heading that sticks below the search box, away from the top of its box. */
-function stuck(node) {
-  const box = node.closest('.box')
-  return node.matches('.box-head') && box !== null
-    && node.getBoundingClientRect().top - box.getBoundingClientRect().top > box.clientTop + 0.5
-}
-
-/** The group a list row sits in, by its heading's key. */
-function groupOf(node) {
-  return node.closest('.box')?.querySelector('.box-head')?.dataset.key
-}
-
-/**
- * Scrolls the list so the first marked row still there sits where it did, whatever moved above it. A row that moved to
- * another group, as an issue does from Open to Queued, holds nothing still; the next marked row keeps the list in
- * place.
- */
-function holdList(marks) {
-  const list = root.querySelector('.list')
-  for (const mark of marks) {
-    const node = list?.querySelector(`[data-key="${CSS.escape(mark.key)}"]`)
-    if (node && groupOf(node) === mark.group) {
-      list.scrollTop += node.getBoundingClientRect().top - mark.top
-      return
-    }
-  }
+  return listMarks(list, hovered)
 }
 
 /**
@@ -106,7 +70,7 @@ function drawPage() {
     ui.pinned = false
   }
   // A search filters the list from its top, so only a redraw that leaves the search alone holds rows still.
-  const marks = foldMark ? [foldMark] : drawnTab === ui.tab && !ui.searched && !listTop ? listMarks() : []
+  const marks = foldMark ? [foldMark] : drawnTab === ui.tab && !ui.searched && !listTop ? marksNow() : []
   foldMark = null
   if (ui.searched || listTop) {
     root.querySelector('.list')?.scrollTo(0, 0)
@@ -114,7 +78,7 @@ function drawPage() {
     listTop = false
   }
   render(html`<${App} />`, root)
-  holdList(marks)
+  holdList(root.querySelector('.list'), marks)
   drawnTab = ui.tab
   if (ui.reveal) {
     root.querySelector('.item.selected')?.scrollIntoView({ block: 'nearest' })
@@ -143,6 +107,11 @@ function drawPage() {
   const log = root.querySelector('.agent-log')
   if (log && ui.logStick) {
     log.scrollTop = log.scrollHeight
+  }
+  for (const checkLog of root.querySelectorAll('.check-log')) {
+    if (ui.checkStick.get(checkLog.dataset.url) !== false) {
+      checkLog.scrollTop = checkLog.scrollHeight
+    }
   }
   const chat = root.querySelector('.chat-log')
   if (chat && ui.chat.stick) {
@@ -260,7 +229,7 @@ function chosen() {
  */
 function toggleGroup(stage) {
   const head = root.querySelector(`.list [data-key="group:${stage}"]`)
-  foldMark = head && stuck(head) ? markOf(head) : null
+  foldMark = head && stuck(head) ? markOf(head, root.querySelector('.list')) : null
   if (ui.collapsed.has(stage)) {
     ui.collapsed.delete(stage)
   } else {
@@ -270,15 +239,18 @@ function toggleGroup(stage) {
   draw()
 }
 
-/** The width of the list's note column, in the notes' characters: its longest note up to NOTE_CHARS, with its tile. */
+/** The width of the list's note column, in the notes' characters: its longest note up to NOTE_CHARS, with its tile.
+ * Merging's notes take a line of their own. */
 function noteWidth() {
-  const longest = Math.max(0, ...groups().flatMap(group => group.cards).map(card => noteOf(card)?.length ?? 0))
+  const longest = Math.max(0, ...groups().filter(group => group.stage !== 'merging')
+    .flatMap(group => group.cards).map(card => noteOf(card)?.length ?? 0))
   return Math.min(longest, NOTE_CHARS) + 3
 }
 
 /**
- * A group's box: its heading, which collapses it, and its cards. The Sort button of Queued, Open, Blocked, Needs
- * Design, Backlog, and Ideas, which sorts the group's order in the store, sits beside its heading.
+ * A group's box: its heading, which collapses it, and its cards, which Merging draws as a queue.
+ * The Sort button of Queued, Open, Blocked, Needs Design, Backlog, and Ideas, which sorts the group's order in the
+ * store, sits beside its heading.
  */
 function Group({ group, selected }) {
   const folded = shut(group.stage)
@@ -296,7 +268,7 @@ function Group({ group, selected }) {
     ${SORTED.has(group.stage) ? html`<div class="box-heading">${head}<${GroupSort} stage=${group.stage} /></div>`
       : head}
     ${folded ? null : group.cards.length === 0 ? html`<div class="empty">Nothing needs you.</div>`
-      : group.cards.map(card => html`<${Item} key=${card.id} card=${card} selected=${card.id === selected} />`)}
+      : group.cards.map(card => html`<${group.stage === 'merging' ? MergingItem : Item} key=${card.id} card=${card} selected=${card.id === selected} />`)}
   </section>`
 }
 
@@ -325,14 +297,14 @@ function ChoreControls({ desk, chore }) {
   const run = times => void post('/api/chore', { desk: desk.id, name: chore.name, times })
   return html`
     ${left === undefined ? null : html`<span class="note">${queueNote(left)}</span>
-      <button type="button" class="small danger" title="Run no more after the run going now"
+      <button type="button" class="small danger" title="Stop after the current run"
         onClick=${() => void post('/api/chore-stop', { desk: desk.id, name: chore.name })}>Stop</button>`}
     ${busy ? null : html`
       <input type="number" class="times" min="1" max="99" value=${ui.choreTimes.get(id) ?? 1}
         aria-label=${`Times to run ${chore.name}`} title="Times to run it, one after another"
         onInput=${event => ui.choreTimes.set(id, Math.max(1, Math.min(99, Number(event.target.value) || 1)))} />
       <button type="button" class="small" onClick=${() => run(ui.choreTimes.get(id) ?? 1)}>Run</button>
-      <button type="button" class="small" title="Run it again each time a run ends, until you stop it"
+      <button type="button" class="small" title="Start another run when one ends, until you stop it"
         onClick=${() => run('forever')}>Loop</button>`}`
 }
 
@@ -371,14 +343,14 @@ async function saveSchedule() {
     sent = await res.json().catch(() => ({}))
     sent.ok = res.ok
   } catch {
-    sent = { ok: false, error: 'the agent-desk server is not answering' }
+    sent = { ok: false, error: 'the agent-desk server isn\'t answering' }
   }
   if (ui.schedule !== asked) {
     return
   }
   if (sent.ok) {
     ui.schedule = null
-    toast(`Opened #${sent.pr}: ${sent.title}.`)
+    toast(`Opened #${sent.pr}: ${sent.title}.`, 'success')
   } else {
     asked.saving = false
     asked.error = sent.error ?? 'the server refused'
@@ -529,6 +501,8 @@ function Search() {
             if (first) {
               select(first.id)
             }
+          } else {
+            toHistorySearch(event)
           }
         }} />
       ${ui.query && html`<button type="button" class="clear-search" title="Clear the search"
@@ -550,7 +524,7 @@ function App() {
     return html`<${Header} /><p class="muted pad">Connecting…</p>`
   }
   if (ui.server.desks.length === 0) {
-    return html`<${Header} /><p class="muted pad">No projects are registered; run agent-desk install in one.</p>`
+    return html`<${Header} /><p class="muted pad">No projects are registered. Run <code>agent-desk install</code> in a project to add one.</p>`
   }
   // The New Issue form and the Resources view take the panel in place of the card, which the list leaves unselected
   // meanwhile.
@@ -571,12 +545,12 @@ function App() {
           : card ? html`<${Detail} key=${card.id} card=${card} visible=${shown} />` : null}
       </div>
       ${ui.side === 'runners' ? html`<${Runners} shown=${shown} />`
-        : ui.side === 'history' ? html`<${History} />` : ui.side === 'chat' ? html`<${Chat} card=${card} />`
-          : ui.side === 'github' ? html`<${GitHub} />` : null}
+        : ui.side === 'history' ? html`<${History} showing=${card?.id} />`
+          : ui.side === 'chat' ? html`<${Chat} card=${card} />` : ui.side === 'github' ? html`<${GitHub} />` : null}
     </main>
-    <div class="toasts" aria-live="polite">${ui.toasts.map(one => html`<div class="toast" key=${one.id}>
-      ${one.text}</div>`)}</div>
-    ${ui.help ? html`<${Help} />` : null}`
+    <${Toasts} />
+    ${ui.help ? html`<${Help} />` : null}
+    ${ui.webServer.open ? html`<${ServerDialog} />` : null}`
 }
 
 /**
@@ -590,22 +564,21 @@ function onKey(event) {
   }
   // While the New Issue form or the Resources view shows, no card is open, so a card's keys press nothing.
   const card = panelTaken() ? null : current()
-  if (key === 'Escape' && ui.newIssue.open && !ui.help) {
+  if (key === 'Escape' && ui.newIssue.open) {
     closeNewIssue()
     event.preventDefault()
     return
-  } else if (key === 'Escape' && ui.resources.open && !ui.help) {
+  } else if (key === 'Escape' && ui.resources.open) {
     closeResources()
     event.preventDefault()
     return
   } else if (key === 'Escape') {
-    if (!ui.confirming && !ui.reviewConfirm && !ui.help && card) {
+    if (!ui.confirming && !ui.reviewConfirm && card) {
       closeDetail()
       return
     }
     ui.confirming = null
     ui.reviewConfirm = null
-    ui.help = false
   } else if ((key === 'ArrowLeft' || key === 'ArrowRight') && card) {
     // The open card's tabs, in the order they show; the arrows stop at either end.
     const tabs = [...root.querySelectorAll('.gh-main .tabnav button')]
@@ -618,7 +591,8 @@ function onKey(event) {
     box?.focus()
     box?.select()
   } else if (key === '?') {
-    ui.help = !ui.help
+    // The keys sheet's own keys close it, since keys pressed in it never reach the page.
+    ui.help = true
   } else if (key === 'h') {
     toggleSide('history')
   } else if (key === '\\') {
@@ -707,6 +681,7 @@ function connect() {
     ui.storeEvent = Number(lastId) || 0
     ui.server = JSON.parse(event.data)
     ui.connected = true
+    onServerState(ui.server)
     if (ui.tab !== 'all' && !ui.server.desks.some(desk => desk.id === ui.tab)) {
       ui.tab = 'all'
     }
@@ -723,7 +698,7 @@ function connect() {
       }
     }
   })
-  stream.addEventListener('toast', event => toast(JSON.parse(event.data).text))
+  stream.addEventListener('toast', event => toastSent(JSON.parse(event.data)))
   stream.addEventListener('chat', event => {
     applyChat(JSON.parse(event.data))
     draw()
@@ -780,12 +755,19 @@ document.addEventListener('click', event => {
     void visit(item.desk, item.number)
   }
 })
-// A working agent's log reads again while it shows; logOf() asks the server only once the last read is LOG_MS old.
+// A working agent's log, and an open log of a check that runs, read again while they show; each asks the server only
+// once its last read is LOG_MS old.
 setInterval(() => {
-  if (ui.detailTab === 'log' && current()?.stage === 'working') {
+  if (followsLog(current()) || followsShownChecks(current())) {
     draw()
   }
 }, LOG_MS)
+// Merging's timers count on between the board's reads.
+setInterval(() => {
+  if (shownDesks().some(desk => ready(desk) && desk.cards.some(card => card.stage === 'merging'))) {
+    draw()
+  }
+}, MERGE_TIMER_MS)
 document.addEventListener('pointermove', event => {
   pointer = { x: event.clientX, y: event.clientY }
 })

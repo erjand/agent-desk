@@ -15,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import branch_watch  # noqa: E402
 import checks  # noqa: E402
+import chore_repeat  # noqa: E402
 import dispatch  # noqa: E402
+import seeds  # noqa: E402
 import store  # noqa: E402
 
 REPO = "org/game"
@@ -114,7 +116,8 @@ class DispatchCase(unittest.TestCase):
                if key not in ("AGENT_DESK_RUN", "AGENT_DESK_AUTHOR")}
         env["GH_REPO"] = REPO
         for patch in (mock.patch.dict(os.environ, env, clear=True),
-                      mock.patch.object(store, "PROJECTS", self.folder / "projects")):
+                      mock.patch.object(store, "PROJECTS", self.folder / "projects"),
+                      mock.patch.object(chore_repeat, "STATE", self.folder / "state")):
             patch.start()
             self.addCleanup(patch.stop)
         self.store = store.Store(self.folder / "desk.sqlite")
@@ -166,7 +169,8 @@ class GitCase(DispatchCase):
         super().setUp()
         for patch in (mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}),
                       mock.patch.object(checks, "LOGS", self.folder / "logs"),
-                      mock.patch.object(checks, "WORK", self.folder / "work")):
+                      mock.patch.object(checks, "WORK", self.folder / "work"),
+                      mock.patch.object(seeds, "COPIES", self.folder / "seed-copies.log")):
             patch.start()
             self.addCleanup(patch.stop)
         self.git("init", "-q", "-b", "main")

@@ -11,6 +11,8 @@ import type { Row, RowAction } from '../types'
 const RUN_MINUTES: Record<string, number> = { agent: 180, fix: 90, chores: 120, discussion: 30 }
 const BENCHMARK_MINUTES = 300
 const WARN_MINUTES = 30
+// The statuses of a run that ended short, as the store writes them.
+const ENDED_SHORT = new Set(['failed', 'timed-out', 'lost'])
 
 /**
  * A run the dispatcher holds on this machine, as lib/dispatch.py lists it: an agent run's target is an issue's number,
@@ -26,6 +28,11 @@ export type DeskRun = { id: number; kind: string; target: string; status: string
   gate?: string; reason?: string
   /** The minutes its `agent-desk gpu` calls held a GPU slot and queued for one, once one ended. */
   gpu_held?: number; gpu_queued?: number
+  /**
+   * Set on an agent's failed run on an issue whose open review moved on since, by a later run or a move of its branch.
+   * The review's row leaves such a run out, while a stopped issue's Continue still asks for it again.
+   */
+  answered?: boolean
   /** Once it started, the Claude account it bills, `subscription` or `api`, as lib/account.py describes. */
   account?: string
   /**
@@ -35,7 +42,7 @@ export type DeskRun = { id: number; kind: string; target: string; status: string
   stalled?: Stall }
 
 /** A stalled run's waiting tool call, as `agent-desk board --json` gives it. */
-export type Stall = { since: string; tool: string; summary?: string }
+type Stall = { since: string; tool: string; summary?: string }
 
 /** A branch check running now, as `agent-desk board --json` lists it, with its review's number or null. */
 export type RunningCheck = { branch: string; review: number | null; head: string; startedAt: string | null }
@@ -43,11 +50,11 @@ export type RunningCheck = { branch: string; review: number | null; head: string
 /** A queued branch check the dispatcher holds, as `agent-desk board --json` lists it, with the gate and why. */
 type WaitingCheck = { branch: string; review: number | null; head: string; gate: string; reason: string }
 
-// The gates whose reason a Queued card shows: the others, the desk's mode, blockers, serial slots, and target locks,
-// show in the card's own note or the issue's state already. A request held for its on-hold issue shows as a request
-// of its own, since the issue's card is in Blocked.
-const QUEUED_GATES = new Set(['memory', 'usage', 'slot', 'hold'])
-// The end of the note lib/merges.py gives a queued review whose queue waits on an auto-fix run, and on a branch check.
+// The gates whose reason a Queued card shows, the main checkout's sync among them: the others, the desk's mode,
+// blockers, serial slots, and target locks, show in the card's own note or the issue's state already. A request held
+// for its on-hold issue shows as a request of its own, since the issue's card is in Blocked.
+const QUEUED_GATES = new Set(['memory', 'usage', 'slot', 'hold', 'sync'])
+// The end of the note lib/merge_rules.py gives a queued review that waits on an auto-fix run, and on a branch check.
 const FIX_WAIT = /auto-fix (resolving|adapting it to main)$/
 const CHECK_WAIT = /checks starting$/
 // The branches lib/merges.py tests a batch of reviews on, as its BATCH_PREFIX names them.
@@ -126,12 +133,12 @@ export function stallNote(now: number, stall: unknown): string | undefined {
 
 /**
  * What Stop Command asks at `now` before it stops a stalled run's command, with its tool, the first line of its input,
- * and how long it has run, such as `Stop Bash: cargo test … after 14 min? The agent goes on with its failure.`;
+ * and how long it has run, such as `Stop Bash: cargo test … after 14 min? The agent sees it fail and keeps going.`;
  * undefined for a run that doesn't stall.
  */
 export function stopAsk(now: number, stall: unknown): string | undefined {
   const one = stallOf(now, stall)
-  return one && `Stop ${one.what} after ${one.minutes} min? The agent goes on with its failure.`
+  return one && `Stop ${one.what} after ${one.minutes} min? The agent sees it fail and keeps going.`
 }
 
 /** Minutes as a GPU total reads them: whole minutes, or `<1 min` for a part of one. */
@@ -170,29 +177,28 @@ export function waitingChecks(listed: unknown): WaitingCheck[] {
 /**
  * A merging review's note with why the dispatcher holds the run its queue waits on: the review's auto-fix run, a `fix`
  * of its PR that waits, in place of `auto-fix resolving` or `auto-fix adapting it to main`, or the branch check of its
- * head, or of its batch on a merge-queue/ branch, in place of `checks starting`. Any other note stays as it is, as
- * does `after #<n>` on the reviews behind it.
+ * head, or of its batch on a merge-queue/ branch, in place of `checks starting`. Any other note stays as it is.
  */
 export function mergeWait(note: string, pr: number, branch: string | undefined, units: DeskRun[],
   checks: WaitingCheck[]): string {
   if (FIX_WAIT.test(note)) {
     const fix = units.find(one => one.kind === 'fix' && one.status === 'requested' && one.target === String(pr)
       && one.reason)
-    return fix ? note.replace(FIX_WAIT, `auto-fix waits for ${fix.reason}`) : note
+    return fix ? note.replace(FIX_WAIT, `auto-fix waiting for ${fix.reason}`) : note
   }
   if (CHECK_WAIT.test(note)) {
     const batch = note.startsWith('batch with ')
     const check = checks.find(one => (batch ? one.branch.startsWith(BATCH_PREFIX)
       : one.review === pr || one.branch === branch))
-    return check ? note.replace(CHECK_WAIT, `check waits for ${check.reason}`) : note
+    return check ? note.replace(CHECK_WAIT, `check waiting for ${check.reason}`) : note
   }
   return note
 }
 
 /**
  * A Queued row with why the dispatcher holds its request, after any note it has, when the gate is spare memory, the
- * weekly usage limit, a free slot, or its issue on hold: the request the row names, or else the newest that waits on
- * its issue.
+ * weekly usage limit, a free slot, its issue on hold, or the main checkout's sync: the request the row names, or else
+ * the newest that waits on its issue.
  */
 export function queuedWait(row: Row, units: DeskRun[], issueOfPr: Map<number, number>): Row {
   const issue = row.pr ? row.issue : row.number
@@ -201,7 +207,7 @@ export function queuedWait(row: Row, units: DeskRun[], issueOfPr: Map<number, nu
   if (!request?.reason || !QUEUED_GATES.has(request.gate ?? '')) {
     return row
   }
-  const note = [row.note, `waits for ${request.reason}`].filter(Boolean).join('; ')
+  const note = [row.note, `waiting for ${request.reason}`].filter(Boolean).join('; ')
   return { ...row, text: `${row.title ?? row.text}  (${note})`, note }
 }
 
@@ -238,7 +244,7 @@ function numberOfUnit(one: DeskRun): number {
 }
 
 /** Whether a run is an agent's discussion of an idea, which changes no code and leaves its issue's state alone. */
-export function discusses(one: DeskRun): boolean {
+function discusses(one: DeskRun): boolean {
   return one.kind === 'agent' && one.target.startsWith('idea-')
 }
 
@@ -335,21 +341,53 @@ export function continues(one: DeskRun): boolean {
   return worksIssue(one) && !discusses(one) && one.status === 'timed-out'
 }
 
+/** Whether an agent or fix run worked review `pr`, by the review's number or by the issue of its agent branch. */
+function worksReview(one: DeskRun, pr: number, issueOfPr: Map<number, number>): boolean {
+  return one.kind !== 'chore' && !discusses(one)
+    && (worksIssue(one) ? issueOfPr.get(pr) : pr) === numberOfUnit(one)
+}
+
 /**
- * A unit's run that failed, timed out, or vanished shows in Needs You until a later run asks for its target, or its
- * issue or PR closes, unless its id is in `covered`, the runs a stopped issue's row carries as its rerun, which shows
- * the run in its place. Its row carries the run's id below zero, which tells Retry and Dismiss it from an Actions
- * run's: Retry asks the dispatcher for the run again, and reads Continue on a row that continues. A run whose unit the
- * store names has a Log, the command that prints the unit's log from the journal. An agent's run on an issue names the
- * issue's open review as Working's row does, while Open still opens the issue.
+ * The newest agent or fix run on open review `pr` that failed, timed out, or was lost, while no later run and no move
+ * of the review's branch answered it; undefined for none.
+ */
+export function reviewFailure(units: DeskRun[], pr: number, issueOfPr: Map<number, number>): DeskRun | undefined {
+  return newestFailure(units.filter(one => !one.answered && worksReview(one, pr, issueOfPr)))
+}
+
+/**
+ * A review's row with its failed run folded in: its note leads with how the run ended, such as `auto-fix failed` or
+ * `agent run timed out`, ahead of the review's own, and it offers the run's Log. An agent's run adds Retry, which acts
+ * on the row's `rerun`; a fix run adds none, since Fix covers it.
+ */
+export function withFailure(row: Row, failure: DeskRun | undefined): Row {
+  if (failure === undefined) {
+    return row
+  }
+  const agent = failure.kind === 'agent'
+  const note = [`${agent ? 'agent run' : 'auto-fix'} ${endedAs(failure)}`, row.note].filter(Boolean).join(': ')
+  const log = logOf(failure)
+  const [open, ...rest] = row.actions
+  return { ...row, text: `${row.state}  ${row.title}  (${note})`, note, ...(log ? { log } : {}),
+    ...(agent ? { rerun: -failure.id, ...(continues(failure) ? { continues: true } : {}) } : {}),
+    actions: [open, ...(log ? ['log'] : []), ...rest, ...(agent ? ['retry'] : [])] as RowAction[] }
+}
+
+/**
+ * A chore, a discussion, or an agent's run on an issue without an open review that failed, timed out, or vanished shows
+ * in Needs You until a later run asks for its target, or its issue closes, unless its id is in `covered`, the runs a
+ * stopped issue's row carries as its rerun, which shows the run in its place. A run on an open review shows on the
+ * review's row, as withFailure folds it in. The row carries the run's id below zero, which tells Retry and Dismiss it
+ * from an Actions run's: Retry asks the dispatcher for the run again, and reads Continue on a row that continues. A run
+ * whose unit the store names has a Log, the command that prints the unit's log from the journal.
  */
 export function unitFailures(units: DeskRun[], seen: UnitContext, covered: Set<number> = new Set()): Row[] {
-  const ended = units.filter(one => ['failed', 'timed-out', 'lost'].includes(one.status) && !covered.has(one.id))
+  const onReview = (one: DeskRun) => [...seen.openPrs].some(pr => worksReview(one, pr, seen.issueOfPr))
+  const ended = units.filter(one => ENDED_SHORT.has(one.status) && !covered.has(one.id) && !onReview(one))
   return ended.flatMap(one => {
     const chore = one.kind === 'chore'
     const number = chore ? undefined : known(numberOfUnit(one))
-    const shown = worksIssue(one) ? seen.issues.get(number ?? Number.NaN)
-      : seen.openPrs.has(number ?? Number.NaN) ? seen.prs.get(number ?? Number.NaN) : undefined
+    const shown = worksIssue(one) ? seen.issues.get(number ?? Number.NaN) : undefined
     if (!chore && shown === undefined) {
       return []
     }
@@ -357,8 +395,7 @@ export function unitFailures(units: DeskRun[], seen: UnitContext, covered: Set<n
     const workflow = workflowOf(one)
     const title = chore ? one.target : shown?.title ?? ''
     const log = logOf(one)
-    const ref = !worksIssue(one) ? seen.refOf(number) : discusses(one) ? { number } : seen.workRef(number)
-    return [{ key: `failed-unit-${one.id}`, text: `${state}  ${workflow}: ${title}`, ...ref,
+    return [{ key: `failed-unit-${one.id}`, text: `${state}  ${workflow}: ${title}`, ...(chore ? {} : { number }),
       ...(shown ? { url: shown.url } : {}),
       ...(log ? { log } : {}), run: -one.id, ...(continues(one) ? { continues: true } : {}), title, state,
       note: workflow, ...(one.ended_at ? { since: one.ended_at } : {}),
@@ -378,7 +415,7 @@ export function unitRequests(units: DeskRun[], seen: Pick<UnitContext, 'issues' 
   return units.filter(one => one.status === 'requested').flatMap(one => {
     if (one.kind === 'chore') {
       const title = `chore: ${one.target}`
-      return [{ key: `request-${one.id}`, text: `${title}  (waits to start)`, title, note: 'waits to start',
+      return [{ key: `request-${one.id}`, text: `${title}  (waiting to start)`, title, note: 'waiting to start',
         request: one.id, actions: ['cancel'] as RowAction[] }]
     }
     const number = numberOfUnit(one)
@@ -386,9 +423,9 @@ export function unitRequests(units: DeskRun[], seen: Pick<UnitContext, 'issues' 
     if (shown === undefined || queued.has(issueOfUnit(one, seen.issueOfPr))) {
       return []
     }
-    return [{ key: `request-${one.id}`, text: `${shown.title}  (waits to start)`,
+    return [{ key: `request-${one.id}`, text: `${shown.title}  (waiting to start)`,
       ...(worksIssue(one) ? { number } : seen.refOf(number)), url: shown.url, title: shown.title,
-      note: 'waits to start', request: one.id,
+      note: 'waiting to start', request: one.id,
       actions: (one.gate === 'hold' && worksIssue(one) ? ['open', 'unpause', 'cancel']
         : ['open', 'cancel']) as RowAction[] }]
   })
@@ -415,8 +452,13 @@ export function waitingRequest(units: DeskRun[], issue: number, issueOfPr: Map<n
  */
 export function lastFailure(units: DeskRun[], issue: number,
   answered: (ended: string) => boolean): DeskRun | undefined {
-  return units.filter(one => worksIssue(one) && !discusses(one) && numberOfUnit(one) === issue
-    && ['failed', 'timed-out', 'lost'].includes(one.status) && !(one.ended_at && answered(one.ended_at)))
+  return newestFailure(units.filter(one => worksIssue(one) && !discusses(one) && numberOfUnit(one) === issue
+    && !(one.ended_at && answered(one.ended_at))))
+}
+
+/** The run among `units` that failed, timed out, or was lost last; undefined for none. */
+function newestFailure(units: DeskRun[]): DeskRun | undefined {
+  return units.filter(one => ENDED_SHORT.has(one.status))
     .sort((a, b) => (b.ended_at ?? '').localeCompare(a.ended_at ?? '') || b.id - a.id)[0]
 }
 

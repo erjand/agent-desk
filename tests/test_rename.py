@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import assets  # noqa: E402
+import checks  # noqa: E402
 import store  # noqa: E402
 
 OLD, NEW = "org/game", "org/game-dev"
@@ -114,6 +115,31 @@ class RenameCase(unittest.TestCase):
         return sorted(str(path.relative_to(self.state)) for path in self.state.rglob("*")
                       if path.is_file() and not path.name.startswith("desk.sqlite"))
 
+    def check_slots(self):
+        """
+        The kept worktrees branch checks leave in two of the project's slots and one of another project whose name
+        starts with its own, each with a built seed and its lock, and the second with the set-up mark of a check
+        stopped before its teardown.
+        """
+        self.work = self.root / "cache" / "agent-desk" / "checks"
+        self.work.mkdir(parents=True)
+        self.git("-C", str(self.checkout), "commit", "--quiet", "--allow-empty", "-m", "Start")
+        for name in ("org__game-slot-1", "org__game-slot-2", "org__game-x-slot-1"):
+            self.git("-C", str(self.checkout), "worktree", "add", "--quiet", "--detach", str(self.work / name))
+            (self.work / name / "target").mkdir()
+            (self.work / name / "target" / "seed.bin").write_text("built\n")
+            (self.work / f"{name}.lock").write_text("")
+        (self.work / "org__game-slot-2.set-up").write_text("")
+
+    def worktree_records(self):
+        """The folder names of the main checkout's other worktrees, as git records them."""
+        out = self.git("-C", str(self.checkout), "worktree", "list", "--porcelain")
+        return sorted(Path(line.split(" ", 1)[1]).name for line in out.splitlines()
+                      if line.startswith("worktree ") and Path(line.split(" ", 1)[1]).name != self.checkout.name)
+
+    def work_tree(self):
+        return sorted(path.name for path in self.work.iterdir())
+
     def backup_repo(self):
         """A backup repository holding the project's folder, as `agent-desk backup` writes it."""
         self.git("init", "--quiet", "--initial-branch=main", str(self.data))
@@ -132,7 +158,7 @@ class RenameTest(RenameCase):
         self.assertTrue(all(before.values()), before)
         out, _ = self.rename(OLD, NEW)
         self.assertEqual([line[2:] for line in out.splitlines() if line.startswith("- ")],
-                         ["check", "store", "files", "hold", "projects", "remote", "backup"])
+                         ["check", "store", "files", "worktrees", "hold", "projects", "remote", "backup"])
         self.assertEqual(set(self.counts(OLD).values()), {0})
         after = self.counts(NEW)
         # The rename adds its own event under the new name.
@@ -189,6 +215,30 @@ class RenameTest(RenameCase):
         self.rename(NEW, "org/game-3")
         self.assertEqual(self.git("-C", str(self.checkout), "remote"), "")
 
+    def test_the_check_slots_move_with_git_records_the_next_check_reuses(self):
+        self.check_slots()
+        out, _ = self.rename(OLD, NEW)
+        self.assertIn(f"Moved check slot 1's worktree and lock from org__game-slot-1 to org__game-dev-slot-1 in "
+                      f"{self.work}.", out)
+        self.assertIn("Moved check slot 2's worktree, lock, and set-up mark from org__game-slot-2 to "
+                      "org__game-dev-slot-2", out)
+        self.assertEqual(self.work_tree(), ["org__game-dev-slot-1", "org__game-dev-slot-1.lock", "org__game-dev-slot-2",
+                                            "org__game-dev-slot-2.lock", "org__game-dev-slot-2.set-up",
+                                            "org__game-x-slot-1", "org__game-x-slot-1.lock"])
+        self.assertEqual(self.worktree_records(),
+                         ["org__game-dev-slot-1", "org__game-dev-slot-2", "org__game-x-slot-1"])
+        self.assertEqual(self.git("-C", str(self.checkout), "worktree", "prune", "--dry-run", "--verbose"), "")
+        head = self.git("-C", str(self.checkout), "rev-parse", "HEAD").strip()
+        with open(self.root / "check.log", "w+", encoding="utf-8") as log:
+            ready = checks.ready_worktree(checks.Steps(log), self.checkout, self.work / "org__game-dev-slot-1", head,
+                                          ["target"])
+            log.seek(0)
+            text = log.read()
+        self.assertTrue(ready, text)
+        self.assertIn("Reset the kept worktree", text)
+        self.assertNotIn("Make a kept worktree", text)
+        self.assertEqual((self.work / "org__game-dev-slot-1" / "target" / "seed.bin").read_text(), "built\n")
+
     def test_the_backup_folder_moves_with_git_mv_in_one_commit(self):
         self.backup_repo()
         self.rename(OLD, NEW)
@@ -215,8 +265,13 @@ class RenameTest(RenameCase):
 
     def test_a_dry_run_prints_each_step_and_changes_nothing(self):
         self.backup_repo()
+        self.check_slots()
         tree, projects, hold = self.state_tree(), self.projects.read_text(), (self.state / "hold.json").read_bytes()
+        slots = (self.work_tree(), self.worktree_records())
         out, _ = self.rename("--dry-run", OLD, NEW)
+        self.assertIn("Would move check slot 2's worktree, lock, and set-up mark from org__game-slot-2 to "
+                      "org__game-dev-slot-2", out)
+        self.assertEqual((self.work_tree(), self.worktree_records()), slots)
         self.assertIn("Would rename org/game to org/game-dev in the store", out)
         self.assertIn("Would move merges/org__game.json to merges/org__game-dev.json.", out)
         self.assertIn("Would rename its mode, its slot overrides, its picks in hold.json.", out)
@@ -254,7 +309,7 @@ class RefusalTest(RenameCase):
     def test_a_check_hold_keeps_queued_moves_to_the_new_name(self):
         desk = self.store()
         check = desk.check_queue(OLD, "agent/issue-1", "b" * 40)
-        desk.check_waits(check, "mode", "Resume")
+        desk.check_waits(check, "mode", "you to press Resume")
         out, _ = self.rename("--dry-run", OLD, NEW)
         self.assertNotIn("Would refuse now", out)
         out, _ = self.rename(OLD, NEW)
@@ -312,6 +367,24 @@ class RerunTest(RenameCase):
         self.assertNotIn("Renamed org/game to org/game-dev in", out)
         events = [one for one in self.store().events_since(0) if one["type"] == "project-renamed"]
         self.assertEqual(len(events), 1)
+
+    def test_a_rerun_after_the_worktrees_step_fails_moves_the_slots_left(self):
+        self.check_slots()
+        # A folder under the new name of slot 2 stops the step after it moved slot 1.
+        (self.work / "org__game-dev-slot-2").mkdir()
+        _, err = self.rename(OLD, NEW, status=1)
+        self.assertIn(f"stopped at worktrees: both {self.work / 'org__game-slot-2'} and "
+                      f"{self.work / 'org__game-dev-slot-2'} exist.", err)
+        self.assertEqual(self.worktree_records(), ["org__game-dev-slot-1", "org__game-slot-2", "org__game-x-slot-1"])
+        (self.work / "org__game-dev-slot-2").rmdir()
+        out, _ = self.rename(OLD, NEW)
+        self.assertNotIn("check slot 1", out)
+        self.assertIn("Moved check slot 2's worktree, lock, and set-up mark", out)
+        self.assertEqual(self.worktree_records(),
+                         ["org__game-dev-slot-1", "org__game-dev-slot-2", "org__game-x-slot-1"])
+        self.assertEqual(self.git("-C", str(self.checkout), "worktree", "prune", "--dry-run", "--verbose"), "")
+        out, _ = self.rename(OLD, NEW)
+        self.assertIn(f"Done: {self.work} holds no check slot of {OLD}.", out)
 
 
 if __name__ == "__main__":

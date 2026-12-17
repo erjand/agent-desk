@@ -6,12 +6,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 import review_checks  # noqa: E402
 import store  # noqa: E402
+import store_cli  # noqa: E402
 from test_store import REPO, StoreCase  # noqa: E402
 
 BRANCH = "agent/issue-1"
@@ -128,12 +130,74 @@ class ReviewChecksTest(StoreCase):
         self.assertEqual(status, 1)
         self.assertIn("agent-desk-dispatch.service", said[-1])
 
+    def test_watch_asks_for_a_check_of_a_drafts_head_once_and_a_plain_read_says_how(self):
+        self.store.review_update(REPO, self.number, draft=True)
+        status, said = self.checks()
+        self.assertEqual(status, 8)
+        self.assertIn("A draft's head gets a check when `review checks --watch` asks for one.", said[0])
+        self.assertEqual(self.store.checks(("queued",)), [])
+
+        def end_as(status):
+            def on_sleep(now):
+                for check in self.store.checks(("queued",)):
+                    self.set_status(check["id"], status)
+            return on_sleep
+
+        # A check the dispatcher ended as superseded isn't asked for again by the same watch.
+        status, said = self.checks(watch=True, on_sleep=end_as("superseded"), seconds_per_sleep=100)
+        self.assertEqual(status, 1)
+        [check] = self.store.checks(("superseded",))
+        self.assertEqual((check["branch"], check["head_sha"], check["attempt"]), (BRANCH, self.head, 1))
+        self.assertEqual(said[0], f"Asked for check {check['id']} of draft {BRANCH} at {self.head[:12]}.")
+        self.assertIn("agent-desk-dispatch.service", said[-1])
+        # A new watch asks again, and returns once the check passes.
+        status, said = self.checks(watch=True, on_sleep=end_as("passed"))
+        self.assertEqual((status, said[-1].splitlines()[-1]), (0, "test\tpassed"))
+        self.assertEqual(len(self.store.checks(("passed",))), 1)
+
+    def test_watch_on_a_ready_review_leaves_its_check_to_the_dispatcher(self):
+        status, said = self.checks(watch=True, seconds_per_sleep=100)
+        self.assertEqual(status, 1)
+        self.assertEqual(self.store.checks(("queued",)), [])
+        self.assertNotIn("asks for one", said[0])
+
     def test_the_command_names_the_review_by_its_branch(self):
         self.add_check("passed")
         status, out, err = self.cli("review", "checks", BRANCH, "--watch")
         self.assertEqual((status, err), (0, ""))
         self.assertIn("test\tpassed", out)
         self.assertEqual(self.cli("review", "checks", "9")[0], 1)
+
+    def test_the_command_writes_a_drafts_check_request_only_with_watch(self):
+        self.store.review_update(REPO, self.number, draft=True)
+        opened, open_store = [], store_cli.Store
+
+        def opening(*args, **kwargs):
+            opened.append(kwargs.get("read_only"))
+            return open_store(*args, **kwargs)
+
+        with mock.patch.object(store_cli, "Store", side_effect=opening):
+            status, out, err = self.cli("review", "checks", BRANCH)
+        self.assertEqual((status, err, opened), (8, "", [True]))
+        self.assertIn("asks for one", out)
+        self.assertEqual(self.store.checks(("queued",)), [])
+
+        # The command's own store writes the request, and the check passes at once so the watch returns.
+        ask = store.Store.check_ask
+
+        def ask_and_pass(desk, *args):
+            check = ask(desk, *args)
+            self.set_status(check, "passed")
+            return check
+
+        with mock.patch.object(store_cli, "Store", side_effect=opening), \
+                mock.patch.object(store.Store, "check_ask", ask_and_pass):
+            status, out, err = self.cli("review", "checks", BRANCH, "--watch")
+        self.assertEqual((status, err, opened[-1]), (0, "", False))
+        [check] = self.store.checks(("passed",))
+        self.assertEqual((check["branch"], check["head_sha"]), (BRANCH, self.head))
+        self.assertIn(f"Asked for check {check['id']} of draft {BRANCH} at {self.head[:12]}.", out)
+        self.assertTrue(out.endswith("test\tpassed"))
 
 
 if __name__ == "__main__":

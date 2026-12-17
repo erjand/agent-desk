@@ -6,18 +6,12 @@
 #   agent-desk serial release     ask for a run of each waiting issue whose blockers have all closed and whose run no
 #                                 longer waits at the dispatcher, a serial one only when no issue holds the slot of any
 #                                 of its serial groups and, in Manual, only once it is picked
-# The dispatcher keeps the same gates before it starts a run, as lib/dispatch.py describes, so a run it starts claims
-# at once. claim covers a start outside it, such as agent-desk start in an interactive session, and release a waiting
-# issue whose run ended, such as one claim moved to waiting. The dispatcher also asks for the run of each waiting issue
-# with no request once its gates clear, so an issue claim moved to waiting starts even when no release runs. A queued
-# issue while the store lists an open issue blocking it waits, so it starts from a main that has its blockers' work. A
-# label named `serial` or `serial:<group>` puts an issue in that serial group, and lib/serial_slots.py keeps a slot for
-# each group, so issues of different groups work side by side. A serial issue holds its groups' slots while it is
-# in-progress, which lasts until its review merges or closes. claim exits 3 when it moves the issue to waiting.
+# The dispatcher keeps the same gates before it starts a run, so a run it starts claims at once. claim covers a start
+# outside it, such as agent-desk start in an interactive session, and release a waiting issue whose run ended. See
+# "Issue lifecycle" in docs/reference.md for the blocker and serial group rules. claim exits 3 when it moves the issue
+# to waiting.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 serial_main() {
     source "$(dirname "$0")/common.sh"
     # Every run on this machine shares the main checkout, so a lock there keeps two runs from claiming at once.
@@ -91,6 +85,7 @@ serial issues ahead of it in its serial group finish."
             fi
             # The waiting issues no open issue blocks and no run waits for, with their labels.
             waiting=$(mktemp)
+            trap 'rm -f "$waiting"' EXIT
             desk_store issue list --status waiting --limit 1000 --json number,labels,blockedBy,position |
                 jq --argjson asked "$asked" 'map(select(all(.blockedBy[]; .state != "OPEN")
                     and ((.number | tostring | IN($asked[])) | not)) | {number, labels, position})' >"$waiting"

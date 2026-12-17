@@ -217,9 +217,9 @@ test('Parent and Blocked By open empty, with no sample number that reads as a re
 test('the body starts from the project\'s template, and a project change swaps it only while it is untouched',
   async () => {
     ui.server = { desks: DESKS }
-    answer(201, {}, { yard: '## Goal\n', shed: '## Aim\n' })
+    answer(201, {}, { yard: '## Problem\n', shed: '## Aim\n' })
     await openNewIssue('yard')
-    assert.deepEqual([ui.drafts.get(NEW_ISSUE), ui.newIssue.template], ['## Goal\n', '## Goal\n'])
+    assert.deepEqual([ui.drafts.get(NEW_ISSUE), ui.newIssue.template], ['## Problem\n', '## Problem\n'])
     // An untouched template swaps for the next project's.
     await pickProject('shed')
     assert.deepEqual([ui.drafts.get(NEW_ISSUE), ui.newIssue.template], ['## Aim\n', '## Aim\n'])
@@ -234,13 +234,13 @@ test('the body starts from the project\'s template, and a project change swaps i
     ui.drafts.set(NEW_ISSUE, '')
     closeNewIssue()
     await openNewIssue('yard')
-    assert.equal(ui.drafts.get(NEW_ISSUE), '## Goal\n')
+    assert.equal(ui.drafts.get(NEW_ISSUE), '## Problem\n')
   })
 
 test('a template that arrives after the project changed, or after the person wrote, leaves the body alone',
   async () => {
     ui.server = { desks: DESKS }
-    answer(201, {}, { yard: '## Goal\n', shed: '## Aim\n' })
+    answer(201, {}, { yard: '## Problem\n', shed: '## Aim\n' })
     const late = openNewIssue('yard')
     ui.newIssue.desk = 'shed'
     await late
@@ -254,6 +254,6 @@ test('a template that arrives after the project changed, or after the person wro
     answer(201, {})
     await pickProject('shed')
     assert.equal(ui.drafts.get(NEW_ISSUE), '')
-    assert.equal(untouched(' \n', '## Goal\n'), true)
-    assert.equal(untouched('## Goal\n', null), false)
+    assert.equal(untouched(' \n', '## Problem\n'), true)
+    assert.equal(untouched('## Problem\n', null), false)
   })

@@ -96,10 +96,10 @@ test('the API reads its month\'s spend in whole dollars rounded down and the bud
       tip: 'The API key\'s spend is $63.20 this month, under the $200.00 budget' })
     assert.deepEqual(apiView({ ...api, spent: 199.99 }).text, '$199 / $200')
     assert.deepEqual(apiView({ ...api, spent: 201.4, held: true }), { text: '$201 / $200', tone: 'over',
-      tip: 'The API key\'s spend is $201.40 this month, at the $200.00 budget, so new agent, chore, and fix runs and '
-        + 'the Chat\'s turns wait' })
+      tip: 'The API key\'s spend is $201.40 this month, at the $200.00 budget. New agent, chore, and fix runs and '
+        + 'the Chat\'s replies wait' })
     assert.deepEqual(apiView({ ...api, budget: { on: false, dollars: 200 } }), { text: '$63', tone: 'under',
-      tip: 'The API key\'s spend is $63.20 this month; the API budget is off' })
+      tip: 'The API key\'s spend is $63.20 this month. The API budget is off' })
     assert.deepEqual(apiView({ ...api, budget: null }).text, '$63')
     assert.deepEqual([headerDollars(49.5), headerDollars(1200), headerDollars(0.4, true)], ['$49.50', '$1,200', '$0'])
   })
@@ -160,7 +160,7 @@ test('API billing and unavailable readings omit subscription percentages', () =>
 })
 
 test('the popover names the last reading, when it was read, and when the week resets', () => {
-  assert.equal(readingLine(under), 'Last read 41% at Sun 14:02; the week resets Wed 04:00.')
+  assert.equal(readingLine(under), 'Last read 41% at Sun 14:02. The week resets Wed 04:00.')
   assert.equal(readingLine({ ...under, percent: null, readAt: null }), 'Weekly usage unavailable.')
   assert.equal(spendLine(subscription), 'Last read $63.20 at Sun 14:02.')
   assert.equal(spendLine({ ...subscription, readAt: undefined }), 'Last read $63.20.')
@@ -172,7 +172,7 @@ test('the popover names the last reading, when it was read, and when the week re
   assert.doesNotMatch(textOf(popover()), held)
   ui.server = { usage: over, account: api }
   assert.doesNotMatch(textOf(popover()), held)
-  assert.match(squash(textOf(popover())), /The desk bills the API key, so the limit holds no runs\./)
+  assert.match(squash(textOf(popover())), /The desk bills the API key, so the limit doesn't hold any runs\./)
 })
 
 test('a percentage is a whole number from 0 to 100', () => {
@@ -270,7 +270,7 @@ test('choosing the other account asks to confirm, and the confirm switches it th
   assert.equal(ui.usage.confirm, null, 'the account in use asks nothing')
   ;(choice('API')?.props.onClick as () => void)()
   assert.equal(ui.usage.confirm, 'api')
-  assert.match(squash(textOf(popover())), /Bill the API key from the next run on\?/)
+  assert.match(squash(textOf(popover())), /Bill the API key starting with the next run\?/)
   assert.deepEqual(posted, [], 'nothing switches before the confirm')
   // Cancel drops the confirm.
   ;(button(popover(), 'Cancel')?.props.onClick as () => void)()
@@ -352,7 +352,8 @@ test('the billing popover shows saved runner choices and sets the runner for the
 
   const options = (value: string) =>
     all(byId('issue-runner'), one => one.type === 'option' && one.props.value === value)
-  assert.deepEqual(all(popover(), one => one.type === 'select').map(one => one.props.id), ['issue-runner'])
+  assert.deepEqual(all(popover(), one => one.type === 'select').map(one => one.props.id),
+    ['issue-runner', 'issue-model'])
   assert.equal(byId('issue-runner')?.props['aria-label'], 'Agent runner for all projects')
   assert.equal(byId('issue-runner')?.props.value, 'default', 'projects can follow different configured defaults')
   site.issueRunner = { ...site.issueRunner, override: 'codex' }
@@ -387,6 +388,69 @@ test('the billing popover shows saved runner choices and sets the runner for the
     { path: '/api/issue-runner', data: { all: true, runner: 'local' } },
     { path: '/api/issue-runner', data: { desk: 'site', runner: 'claude' } }])
   assert.equal(ui.server.account.account, 'api')
+})
+
+test('the model dropdown shows for Claude Code projects, mixes on All, names the default, and clears to it',
+  async () => {
+  const runner = (effective: string) => ({ config: 'claude', override: effective === 'claude' ? null : effective,
+    effective })
+  const game = { id: 'game', title: 'Game', issueRunner: runner('claude'),
+    issueModel: { override: null as string | null, default: 'opus' as string | null } }
+  const site = { id: 'site', title: 'Site', issueRunner: runner('codex'),
+    issueModel: { override: 'sonnet' as string | null, default: 'haiku' as string | null } }
+  ui.server = { usage: under, account: api, desks: [game, site] }
+  ui.usage = { ...CLOSED, open: true }
+  const model = () => all(popover(), one => one.props.id === 'issue-model')[0]
+  const choose = (value: string) => (model()?.props.onChange as
+    (event: { currentTarget: { value: string } }) => Promise<void> | undefined)({ currentTarget: { value } })
+  const options = () => all(model(), one => one.type === 'option')
+
+  assert.equal(model()?.props['aria-label'], 'Claude model for all projects')
+  assert.equal(model()?.props.value, 'mixed', 'All counts the Codex project\'s kept override too')
+  assert.deepEqual(options().map(one => [one.props.value, squash(textOf(one))]), [['mixed', 'Mixed settings'],
+    ['default', 'Use project default (Opus)'], ['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'],
+    ['haiku', 'Haiku']])
+  assert.equal(options()[0]?.props.disabled, true)
+  await choose('mixed')
+  const saving = choose('haiku')
+  assert.equal(model()?.props['aria-disabled'], 'true')
+  await choose('opus')
+  await saving
+  assert.equal(model()?.props['aria-disabled'], undefined)
+  const label = () => squash(textOf(options().find(one => one.props.value === 'default')))
+  assert.equal(label(), 'Use project default (Opus)', 'All names the default only Claude Code projects agree on')
+  site.issueRunner = runner('claude')
+  assert.equal(label(), 'Use project default', 'All names none while the defaults differ')
+  site.issueModel = { ...site.issueModel, default: 'opus' }
+  assert.equal(label(), 'Use project default (Opus)')
+  site.issueModel = { ...site.issueModel, default: null }
+  assert.equal(label(), 'Use project default', 'nor while one is unread')
+  site.issueModel = { ...site.issueModel, default: 'haiku' }
+  site.issueRunner = runner('codex')
+
+  ui.tab = 'site'
+  assert.equal(model(), undefined, 'a project on Codex shows no model dropdown')
+  site.issueRunner = runner('local')
+  assert.equal(model(), undefined, 'nor one on Local')
+  site.issueRunner = runner('claude')
+  assert.equal(model()?.props['aria-label'], 'Claude model for Site')
+  assert.equal(model()?.props.value, 'sonnet')
+  assert.equal(label(), 'Use project default (Haiku)', 'the option names the default, not the saved override')
+  site.issueModel = { ...site.issueModel, default: '' }
+  assert.equal(label(), 'Use project default (Claude Code setting)', 'models setting none leaves the user\'s own')
+  site.issueModel = { ...site.issueModel, default: 'sonnet' }
+  assert.equal(label(), 'Use project default (Sonnet)')
+  assert.equal(all(model(), one => one.props.value === 'mixed').length, 0)
+  await choose('default')
+  site.issueModel = { ...site.issueModel, override: null }
+  assert.equal(model()?.props.value, 'default')
+  assert.equal(label(), 'Use project default (Sonnet)')
+  ui.tab = 'all'
+  game.issueRunner = runner('codex')
+  site.issueRunner = runner('local')
+  assert.equal(model(), undefined, 'All hides it while no project runs on Claude Code')
+  assert.deepEqual(posted, [{ path: '/api/issue-model', data: { all: true, model: 'haiku' } },
+    { path: '/api/issue-model', data: { desk: 'site', model: 'default' } }])
 })
 
 test('the button opens the popover as a dialog, and a press outside closes it and saves the valid values typed', () => {

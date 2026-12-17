@@ -47,12 +47,31 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(self.problems({**CONFIG, "testMinutes": minutes}),
                              ["testMinutes must be a whole number of minutes above 0"])
 
+    def test_check_cpus_must_be_a_whole_number_above_0_when_set(self):
+        self.assertEqual(self.problems({**CONFIG, "checkCPUs": 16}), [])
+        for cpus in (0, -1, 2.5, "16", True):
+            self.assertEqual(self.problems({**CONFIG, "checkCPUs": cpus}),
+                             ["checkCPUs must be a whole number of CPU threads above 0"])
+
+    def test_check_memory_gb_must_be_a_whole_number_above_0_when_set(self):
+        self.assertEqual(self.problems({**CONFIG, "checkMemoryGB": 16}), [])
+        for gb in (0, -1, 2.5, "16", True):
+            self.assertEqual(self.problems({**CONFIG, "checkMemoryGB": gb}),
+                             ["checkMemoryGB must be a whole number of GB above 0"])
+
     def test_test_on_base_move_must_be_true_or_false(self):
         for value in (True, False):
             self.assertEqual(self.problems({**CONFIG, "testOnBaseMove": value}), [])
         for value in ("yes", 1):
             self.assertEqual(self.problems({**CONFIG, "testOnBaseMove": value}),
                              ["testOnBaseMove must be true or false"])
+
+    def test_docs_paths_must_be_a_list_of_pathspecs(self):
+        for value in ([], ["*.txt", "notes/"]):
+            self.assertEqual(self.problems({**CONFIG, "docsPaths": value}), [])
+        for value in ("*.txt", ["*.txt", ""], [3]):
+            self.assertEqual(self.problems({**CONFIG, "docsPaths": value}),
+                             ['docsPaths must be a list of git pathspecs, such as "*.txt"'])
 
     def test_limit_minutes_must_name_run_kinds_with_whole_minutes_above_0(self):
         self.assertEqual(self.problems({**CONFIG, "limitMinutes": {"agent": 360, "benchmark": 480}}), [])
@@ -80,7 +99,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_the_runners_key_is_rejected_and_names_slots_and_env(self):
         problems = self.problems({**CONFIG, "runners": {"test": "game", "agent": "game-agent"}})
-        self.assertEqual(problems, ["runners is gone, since the dispatcher starts every run: set how many runs of each "
+        self.assertEqual(problems, ["runners is gone, since the dispatcher starts runs: set how many runs of each "
                                     "kind start at once under slots, and move runners.env to env"])
 
     def test_env_must_map_names_to_strings(self):
@@ -89,9 +108,24 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(self.problems({**CONFIG, "env": env}), ["env must be an object of variable names to strings"])
 
     def test_chore_days_must_be_positive_numbers(self):
-        problems = self.problems({**CONFIG, "chores": {"every": {"audit": 0, "tidy": "7", "lint": True, "ok": 0.5}}})
+        every = {"audit": 0, "tidy": "7", "lint": True, "far": float("inf"), "ok": 0.5, "fine": 2.0}
+        problems = self.problems({**CONFIG, "chores": {"every": every}})
         self.assertEqual(problems, [f"chores.every.{skill} must be a number of days above 0"
-                                    for skill in ("audit", "tidy", "lint")])
+                                    for skill in ("audit", "tidy", "lint", "far")])
+
+    def test_the_chore_gap_and_free_memory_take_any_number_of_0_or_more(self):
+        chores = {"every": {}, "gapHours": 0.5, "minFreeGB": 0, "maxAuditIssues": 0}
+        self.assertEqual(self.problems({**CONFIG, "chores": chores}), [])
+        for value in (-1, "18", True, None, float("nan")):
+            chores = {"gapHours": value, "minFreeGB": value}
+            self.assertEqual(self.problems({**CONFIG, "chores": chores}), [] if value is None else [
+                "chores.gapHours must be a number of hours, 0 or more",
+                "chores.minFreeGB must be a number of GB, 0 or more"])
+
+    def test_the_chore_issue_count_must_be_a_whole_number(self):
+        for value in (2.5, 2.0, -1, "5", True):
+            self.assertEqual(self.problems({**CONFIG, "chores": {"maxAuditIssues": value}}),
+                             ["chores.maxAuditIssues must be a whole number of issues, 0 or more"])
 
     def test_chore_issue_labels_must_be_strings(self):
         self.assertEqual(self.problems({**CONFIG, "chores": {"issueLabels": {"triage": "bug", "audit": ""}}}), [])
@@ -108,12 +142,14 @@ class ConfigTest(unittest.TestCase):
             "slots.agents isn't a slot; the slots are agent, chore, fix, check, benchmark, gpu",
             *[f"slots.{kind} must be a whole number of runs, 0 or more" for kind in ("fix", "chore", "check")]])
 
-    def test_the_worktree_setup_and_teardown_must_be_commands_when_set(self):
-        worktree = {"seeds": [], "setup": "just build", "teardown": "just drop-db"}
+    def test_the_worktree_commands_must_be_commands_when_set(self):
+        worktree = {"seeds": [], "setup": "just build", "teardown": "just drop-db", "prune": "just prune",
+                    "recover": "rm -rf target/debug/incremental"}
         self.assertEqual(self.problems({**CONFIG, "worktree": worktree}), [])
-        problems = self.problems({**CONFIG, "worktree": {"setup": ["just build"], "teardown": 1}})
-        self.assertEqual(problems, ['worktree.setup must be a command run with bash -c, or "" for none',
-                                    'worktree.teardown must be a command run with bash -c, or "" for none'])
+        problems = self.problems({**CONFIG, "worktree": {"setup": ["just build"], "teardown": 1, "prune": True,
+                                                         "recover": {}}})
+        self.assertEqual(problems, [f'worktree.{key} must be a command run with bash -c, or "" for none'
+                                    for key in ("setup", "teardown", "prune", "recover")])
 
     def test_lists_must_be_lists(self):
         problems = self.problems({**CONFIG, "worktree": {"seeds": ".env"}})
@@ -262,6 +298,27 @@ class StateFolderTest(unittest.TestCase):
         self.assertEqual(doctor.check_state(self.state).status, "ok")
 
 
+class BackupFolderTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name) / "agent-desk-data"
+
+    def test_a_missing_backup_repository_passes(self):
+        self.assertEqual(doctor.check_backup(self.data).status, "ok")
+
+    def test_a_repository_group_or_others_can_enter_warns_and_its_fix_narrows_it(self):
+        self.data.mkdir()
+        self.data.chmod(0o755)
+        check = doctor.check_backup(self.data)
+        self.assertEqual(check.status, "warn")
+        self.assertIn("0755", check.what)
+        self.assertEqual(check.fix, f"chmod 700 {self.data}")
+        doctor.subprocess.run(check.fix.split(), check=True)
+        self.assertEqual(doctor.check_backup(self.data),
+                         doctor.Check("ok", f"the backup repository {self.data} is private to its owner"))
+
+
 class LeftoversTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -309,7 +366,7 @@ class ProjectStoreTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.root / "config")}), \
                 mock.patch.object(doctor.store, "DATABASE", self.path), \
                 mock.patch.object(doctor.chore_skills, "resolves", return_value=True):
-            return [(one.status, one.what) for one in doctor.check_project(ROOT, "owner/game", self.main, self.main)
+            return [(one.status, one.what) for one in doctor.check_project("owner/game", self.main, self.main)
                     if "store" in one.what]
 
     def test_a_project_the_store_lacks_fails(self):
@@ -341,8 +398,9 @@ class ProjectTestCommandTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(main / "config")}), \
                 mock.patch.object(doctor.store, "DATABASE", main / "desk.sqlite"), \
                 mock.patch.object(doctor.chore_skills, "resolves", return_value=True):
-            return main, [one for one in doctor.check_project(ROOT, "owner/game", main, main)
-                          if "test" in one.what]
+            # The temp folder's path can hold "test" too, so only the words after it count.
+            return main, [one for one in doctor.check_project("owner/game", main, main)
+                          if "test" in one.what.replace(str(main), "")]
 
     def test_a_missing_or_empty_test_command_warns_that_reviews_merge_untested(self):
         for config in ({}, {"test": ""}, {"test": "  "}):
@@ -355,7 +413,7 @@ class ProjectTestCommandTest(unittest.TestCase):
     def test_a_test_command_passes(self):
         main, found = self.checks({"test": "just test"})
         self.assertEqual([(one.status, one.what) for one in found],
-                         [("ok", f"{main / '.agent-desk.json'} sets test, which each branch check runs: just test")])
+                         [("ok", f"{main / '.agent-desk.json'} sets test, which the branch check runs: just test")])
 
     def test_the_warning_keeps_doctors_exit_status(self):
         tmp = tempfile.TemporaryDirectory()
@@ -374,6 +432,7 @@ class ProjectTestCommandTest(unittest.TestCase):
                 mock.patch.object(doctor, "check_path", return_value=ok), \
                 mock.patch.object(doctor, "check_plugin", return_value=[ok]), \
                 mock.patch.object(doctor, "check_state", return_value=ok), \
+                mock.patch.object(doctor, "check_backup", return_value=ok), \
                 mock.patch.object(doctor, "check_leftovers", return_value=ok), \
                 mock.patch.object(doctor, "check_store", return_value=ok), \
                 mock.patch.object(doctor, "check_usage", return_value=ok), \
@@ -411,7 +470,7 @@ class GitHubTest(unittest.TestCase):
                {"number": 9, "headRefName": "agent/chore-audit-1"}]
         self.assertEqual(self.checks({"pr": (0, json.dumps(prs))}), [
             ("ok", "gh is logged in, for releases and imports"),
-            ("warn", "GitHub has open PRs from agent/* branches, which the desk never sees: #7, #9"),
+            ("warn", "GitHub has open PRs from agent/* branches, which the desk doesn't see: #7, #9"),
         ])
 
     def test_no_agent_pr_passes(self):
@@ -430,7 +489,7 @@ class GitHubTest(unittest.TestCase):
         with mock.patch.object(doctor, "check_github") as github, \
                 mock.patch.object(doctor.store, "DATABASE", main / "desk.sqlite"), \
                 mock.patch.object(doctor.chore_skills, "resolves", return_value=True):
-            doctor.check_project(ROOT, "owner/game", main, main)
+            doctor.check_project("owner/game", main, main)
         github.assert_not_called()
 
 

@@ -5,8 +5,6 @@
 # lib/doctor.py runs the checks and exits 1 when any fails.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 doctor_main() {
     DESK_HELPERS_ONLY=1 source "$(dirname "$0")/common.sh"
     local here repo main project=()

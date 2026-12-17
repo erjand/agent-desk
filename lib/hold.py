@@ -3,11 +3,13 @@
     python3 hold.py set running | manual | held  Auto, Manual, or holds new runs, for every project
     python3 hold.py set running | manual | held <owner/repo>
                                                  Auto, Manual, or Hold for one project, leaving the others as they are
-    python3 hold.py resume                       goes back to Auto or Manual, as the desk was before Hold
+    python3 hold.py resume                       goes back to Auto or Manual, as the desk was before Hold; exits 1
+                                                 and changes nothing when the desk isn't on Hold
     python3 hold.py status                       prints {"state", "since", "before", "picked", "pickedRuns",
                                                  "projects", "slots", "usageLimit", "account", "apiBudget"} as JSON
     python3 hold.py running                      prints the runs working in the dispatcher's units as JSON
-    python3 hold.py start <n> [<owner/repo>]     picks issue n for Manual; on Hold it picks for Resume into Manual
+    python3 hold.py start <n> [<owner/repo>]     picks issue n for Manual, ahead of the unpicked in the start order;
+                                                 on Hold it picks for Resume into Manual
     python3 hold.py start-runs <run>...          picks requests the dispatcher holds, by their ids in the store, for
                                                  Manual; on Hold, for Resume into Manual
     python3 hold.py spend <n>                    drops issue n's pick once its run claims it
@@ -19,13 +21,21 @@
                                                  With neither argument, Claude's usage limit and budget hold too.
     python3 hold.py slots [<owner/repo>]         prints each project's slots, or one's, with its config's and its
                                                  overrides, and `-` for a gpu count left unset
-    python3 hold.py slots [<owner/repo>] <kind>=<n>...
+    python3 hold.py slots [<owner/repo>] <kind>=<n>... [worktree=worktrees|branch]
                                                  overrides a project's slots of each kind named, or the current
-                                                 project's; a count equal to its config's drops that kind's override
-    python3 hold.py slots [<owner/repo>] --reset [<kind>...]
-                                                 drops a project's slot overrides, or those of the kinds named
+                                                 project's, and its worktree mode; a value equal to its config's
+                                                 drops that override
+    python3 hold.py slots [<owner/repo>] --reset [<kind>|worktree...]
+                                                 drops a project's slot and worktree mode overrides, or those named
+    python3 hold.py pool-size <owner/repo> <checkout>
+                                                 prints how many worktrees the project's pool may hold: 1 in Branch
+                                                 mode, and otherwise its agent, chore, and fix slots added up, with
+                                                 the overrides, and at least 1
+    python3 hold.py worktree-mode <owner/repo> <checkout>
+                                                 prints the project's worktree mode, `worktrees` or `branch`, with
+                                                 the override `agent-desk slots` sets
 
-Auto starts every run. Manual starts an agent, fix, or chore run only once you press Start on its row in Queued, however
+Auto starts runs. Manual starts an agent, fix, or chore run only once you press Start on its row in Queued, however
 it got there: an agent-ready label, Retry, Continue, a comment sent to the agent, Fix, a chore's Start Now, and the merge
 queue's fixes each ask for a run that waits for Start, and the chore timer starts nothing. Start on an issue's row
 picks the issue, which a fresh start of it needs, and every request its row shows, by id in `picked_runs`. Unpick
@@ -41,9 +51,13 @@ Setting a mode for every project drops those, and Hold for every project keeps t
 gives each project back its own.
 
 `slots` keeps, by repository, the slot counts `agent-desk slots` sets over a project's `.agent-desk.json`, which
-lib/run_units.py's slots_of lays over the config's. Mode changes and Resume leave them alone. Every change to the state
+lib/run_units.py's slots_of lays over the config's, and under `worktree` the worktree mode it sets over the config's
+`worktree.mode`, which run_units.worktree_mode reads. Mode changes and Resume leave them alone. Every change to the state
 reads it afresh under a lock, so two changes at once never write back a state the other has changed since.
-`issueRunners` keeps each project's choice of Claude Code, Codex, or Local for headless agent runs.
+`issueRunners` keeps each project's choice of Claude Code, Codex, or Local for headless agent runs, and
+`issueModels` its choice of Claude model, which lib/models.py lays over every Claude run's model from `models`. Each
+one's CLI branch, `issue-runner` or `issue-model`, prints a project's choice with its repository alone, and with a
+choice and one or more repositories sets it for each, `default` dropping it.
 """
 
 import fcntl
@@ -60,18 +74,22 @@ from pathlib import Path
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "agent-desk"
 HOLD = STATE / "hold.json"
 LOCK = STATE / "hold.lock"
+# The store whose start order Start moves an issue in; None is the desk's own, and a test names one of its own.
+STORE = None
 STATES = ("running", "manual", "held")
 # The states new runs start in, which Hold goes back to on Resume.
 MODES = ("running", "manual")
 # The fields of the state keyed by project, each with what it holds of the project, as `agent-desk project remove`
 # and `rename` report it.
 PROJECT_FIELDS = {"projects": "its mode", "before_projects": "its mode before Hold", "slots": "its slot overrides",
-                  "issueRunners": "its issue runner override"}
+                  "issueRunners": "its issue runner override", "issueModels": "its Claude model override"}
 ISSUE_RUNNERS = ("claude", "codex", "local")
+# The Claude Code aliases a project's model override takes, each passed to `claude --model` as it is.
+ISSUE_MODELS = ("fable", "opus", "sonnet", "haiku")
 REPO = r"[\w.-]+/[\w.-]+"
-# What a request or check that Hold keeps waiting waits for, as its card says it after "waits for", and why, as the
+# Who a request or check that Hold keeps waiting waits for, as its card says it after "waiting for", and why, as the
 # dispatcher's journal says it.
-MODE_WAITS = {"held": ("Resume", "the desk holds new runs")}
+MODE_WAITS = {"held": ("you to press Resume", "the desk holds new runs")}
 
 
 def status():
@@ -85,7 +103,8 @@ def status():
         # The weekly usage limit, which lib/usage.py reads, the account, which lib/account.py reads, and the API
         # budget, which lib/budget.py reads, outlast a state that went missing.
         data = {"state": "running", "since": None,
-                **{key: data[key] for key in ("usageLimit", "slots", "account", "apiBudget", "issueRunners") if key in data}}
+                **{key: data[key] for key in ("usageLimit", "slots", "account", "apiBudget", "issueRunners", "issueModels")
+                   if key in data}}
     # The issues picked for Manual, as owner/repo#n, and the requests, by their run ids in the store.
     data.setdefault("picked", [])
     data.setdefault("picked_runs", [])
@@ -104,32 +123,37 @@ def slot_override(data, repo):
     return override if isinstance(override, dict) else {}
 
 
-def issue_runner_override(data, repo):
-    """The runner selected for this project, or None when it follows its config."""
-    runners = data.get("issueRunners")
-    runner = runners.get(repo) if isinstance(runners, dict) else None
-    return runner if runner in ISSUE_RUNNERS else None
+def override_of(data, field, choices, repo):
+    """A project's choice in `field`, issueRunners or issueModels, or None when it follows its config."""
+    saved = data.get(field)
+    choice = saved.get(repo) if isinstance(saved, dict) else None
+    return choice if choice in choices else None
 
 
-def set_issue_runner(repo, choice, *more_repos):
-    """Sets or clears the runner override for the named projects in one update."""
-    if choice not in (*ISSUE_RUNNERS, "default"):
-        raise ValueError("Choose claude, codex, local, or default.")
+def set_override(field, choices, repo, choice, *more_repos):
+    """Sets or, with `default`, clears the named projects' choice in `field` in one update."""
+    if choice not in (*choices, "default"):
+        raise ValueError(f"Choose {', '.join(choices)}, or default.")
 
     def change(data):
-        saved = data.get("issueRunners")
-        runners = dict(saved) if isinstance(saved, dict) else {}
+        saved = data.get(field)
+        chosen = dict(saved) if isinstance(saved, dict) else {}
         for project in (repo, *more_repos):
             if choice == "default":
-                runners.pop(project, None)
+                chosen.pop(project, None)
             else:
-                runners[project] = choice
-        if runners:
-            data["issueRunners"] = runners
+                chosen[project] = choice
+        if chosen:
+            data[field] = chosen
         else:
-            data.pop("issueRunners", None)
+            data.pop(field, None)
 
     update(change)
+
+
+def issue_runner_override(data, repo):
+    """The runner selected for this project, or None when it follows its config."""
+    return override_of(data, "issueRunners", ISSUE_RUNNERS, repo)
 
 
 def save(data):
@@ -212,9 +236,15 @@ def set_state(state, now=None, repo=None):
 def resume():
     """
     Goes back to Auto or Manual, whichever the desk was in before Hold, and each project to its own. A project back in
-    Auto drops its picks, and one back in Manual keeps those Start made on Hold.
+    Auto drops its picks, and one back in Manual keeps those Start made on Hold. Returns False and leaves the state
+    unsaved when the desk isn't on Hold, which the check under the lock decides, so a mode change from elsewhere can't
+    slip in between.
     """
-    def back(data):
+    requests = picked_requests()
+    with locked():
+        data = status()
+        if data["state"] != "held":
+            return False
         before = data.get("before", "running")
         projects = {**data.get("before_projects", {}), **data.get("projects", {})}
         data.update(state=before, since=None if before == "running" else time.strftime("%Y-%m-%dT%H:%M:%S%z"))
@@ -223,9 +253,8 @@ def resume():
         if projects:
             data["projects"] = projects
         drop_auto(data, requests)
-
-    requests = picked_requests()
-    update(back)
+        save(data)
+    return True
 
 
 def repo_here():
@@ -245,6 +274,40 @@ def pick(issue, repo):
     """
     key = f"{repo}#{issue}"
     update(lambda data: data["picked"].append(key) if key not in data["picked"] else None)
+
+
+def move_ahead(issue, repo):
+    """
+    Moves a picked issue in its project's start order to just ahead of the first issue before it that has no pick,
+    so the issues Start picked lead the order. Leaves the order alone when every issue before it is picked, when the
+    issue has no place in the order, or when the store can't be opened. A busy store gets the retries of
+    `store.retry_busy`, and one that stays busy leaves the order alone with a line on stderr.
+    """
+    import store
+    picked = {int(key.rsplit("#", 1)[1]) for key in status()["picked"] if key.rsplit("#", 1)[0] == repo}
+    try:
+        desk = store.Store(STORE)
+    except (store.StoreError, sqlite3.Error):
+        return
+
+    def move():
+        numbers = [one["number"] for one in desk.order(repo)]
+        if issue not in numbers:
+            return
+        ahead = numbers[:numbers.index(issue)]
+        place = next((place for place, number in enumerate(ahead, start=1) if number not in picked), None)
+        if place is not None:
+            desk.move(repo, issue, place)
+
+    try:
+        store.retry_busy(move)
+    except sqlite3.OperationalError as error:
+        if store.busy(error):
+            print(f"agent-desk: Could not move {repo}#{issue} up the start order: {error}", file=sys.stderr)
+    except (store.StoreError, sqlite3.Error):
+        pass
+    finally:
+        desk.close()
 
 
 def waiting_requests(path=None):
@@ -362,8 +425,8 @@ def unpick_all(repo=None, requests=None):
     print(json.dumps({"dropped": dropped[0]}))
 
 
-def project_slots(repo):
-    """The project's slots as its `.agent-desk.json` sets them, or None for a project this machine's desk lacks."""
+def project_config(repo):
+    """The project's `.agent-desk.json`, or None for a project this machine's desk lacks."""
     import config
     import run_units
     import store
@@ -377,7 +440,17 @@ def project_slots(repo):
             checkout = desk.project_path(repo)
         finally:
             desk.close()
-    return run_units.slots_of(config.read(checkout)) if checkout else None
+    return config.read(checkout) if checkout else None
+
+
+def project_slots(repo):
+    """The project's slots and, under `worktree`, its worktree mode, as its `.agent-desk.json` sets them, or None for
+    a project this machine's desk lacks."""
+    import run_units
+    configured = project_config(repo)
+    if configured is None:
+        return None
+    return {**run_units.slots_of(configured), "worktree": run_units.worktree_mode(configured)}
 
 
 def keep_override(data, repo, override):
@@ -420,20 +493,44 @@ def show_slots(repos):
     data = status()
     lines = []
     for repo in repos:
-        configured = project_slots(repo) or dict(run_units.DEFAULT_SLOTS)
+        configured = project_slots(repo) or {**run_units.DEFAULT_SLOTS, "worktree": "worktrees"}
         override = slot_override(data, repo)
         lines.append(repo)
-        for kind in configured:
+        for kind in run_units.DEFAULT_SLOTS:
             count = override.get(kind, configured[kind])
             lines.append(f"  {kind:<10}{shown(count):>3}   config {shown(configured[kind]):>2}"
                          + ("   override" if kind in override else ""))
+        mode = run_units.worktree_mode({"worktree": {"mode": configured["worktree"]}}, override)
+        lines.append(f"  {'worktree':<10}{mode}   config {configured['worktree']}"
+                     + ("   override" if "worktree" in override else ""))
     return lines
+
+
+def pool_size(repo, checkout):
+    """How many worktrees a project's pool may hold: 1 in Branch mode, where its runs take turns in one checkout, and
+    otherwise its agent, chore, and fix slots added up, as the dispatcher counts them with the overrides, and at least
+    1, for `agent-desk start` in a project whose slots are all 0."""
+    import config
+    import run_units
+    configured, override = config.read(checkout), slot_override(status(), repo)
+    if run_units.worktree_mode(configured, override) == "branch":
+        return 1
+    slots = run_units.slots_of(configured, override)
+    return max(1, sum(slots[kind] for kind in run_units.CHECKOUT_KINDS))
+
+
+def worktree_mode(repo, checkout):
+    """A project's worktree mode, `worktrees` or `branch`, from its config and the override `agent-desk slots`
+    sets."""
+    import config
+    import run_units
+    return run_units.worktree_mode(config.read(checkout), slot_override(status(), repo))
 
 
 def slots_main(args):
     """`agent-desk slots`: prints, sets, or drops a project's slot overrides. Returns the exit status."""
     import run_units
-    kinds = tuple(run_units.DEFAULT_SLOTS)
+    kinds = (*run_units.DEFAULT_SLOTS, "worktree")
     repo = args.pop(0) if args and re.fullmatch(REPO, args[0]) else None
     if not args:
         repos = [repo] if repo else list(dict.fromkeys(
@@ -448,10 +545,11 @@ def slots_main(args):
     pairs = [] if reset else [one.partition("=") for one in args]
     counts = {kind: n for kind, _, n in pairs}
     wrong = [one for one in names if one not in kinds] if reset else [
-        "".join(pair) for pair in pairs if pair[0] not in kinds or not pair[1] or not pair[2].isdigit()]
+        "".join(pair) for pair in pairs if pair[0] not in kinds or not pair[1]
+        or not (pair[2] in run_units.WORKTREE_MODES if pair[0] == "worktree" else pair[2].isdigit())]
     if wrong:
-        print(f"agent-desk slots: {' '.join(wrong)}: name a kind of {', '.join(kinds)}, as <kind>=<n> with n a whole "
-              "number of 0 or more.", file=sys.stderr)
+        print(f"agent-desk slots: {' '.join(wrong)}: name a kind of {', '.join(kinds[:-1])}, as <kind>=<n> with n a "
+              f"whole number of 0 or more, or set worktree={'|'.join(run_units.WORKTREE_MODES)}.", file=sys.stderr)
         return 2
     repo = repo or repo_here()
     if not repo:
@@ -465,7 +563,7 @@ def slots_main(args):
         if configured is None:
             print(f"agent-desk: {repo} is no project on this machine's desk.", file=sys.stderr)
             return 1
-        set_slots(repo, {kind: int(n) for kind, n in counts.items()}, configured)
+        set_slots(repo, {kind: n if kind == "worktree" else int(n) for kind, n in counts.items()}, configured)
     print("\n".join(show_slots([repo])))
     return 0
 
@@ -477,7 +575,9 @@ def main(argv):
           and re.fullmatch(REPO, argv[3])):
         set_state(argv[2], repo=argv[3])
     elif len(argv) == 2 and argv[1] == "resume":
-        resume()
+        if not resume():
+            print("agent-desk: the desk isn't on Hold, so Resume left the mode as it was.", file=sys.stderr)
+            return 1
     elif len(argv) == 2 and argv[1] == "status":
         current = status()
         print(json.dumps({**{key: current.get(key) for key in ("state", "since", "before", "picked")},
@@ -487,13 +587,18 @@ def main(argv):
                           "apiBudget": current.get("apiBudget")}))
     elif len(argv) >= 2 and argv[1] == "slots":
         return slots_main(argv[2:])
-    elif (len(argv) >= 3 and argv[1] == "issue-runner"
+    elif len(argv) == 4 and argv[1] == "pool-size" and re.fullmatch(REPO, argv[2]):
+        print(pool_size(argv[2], argv[3]))
+    elif len(argv) == 4 and argv[1] == "worktree-mode" and re.fullmatch(REPO, argv[2]):
+        print(worktree_mode(argv[2], argv[3]))
+    elif (len(argv) >= 3 and argv[1] in ("issue-runner", "issue-model")
           and all(re.fullmatch(REPO, repo) for repo in (argv[2], *argv[4:]))):
+        field, choices = ("issueRunners", ISSUE_RUNNERS) if argv[1] == "issue-runner" else ("issueModels", ISSUE_MODELS)
         if len(argv) == 3:
-            print(issue_runner_override(status(), argv[2]) or "")
+            print(override_of(status(), field, choices, argv[2]) or "")
         else:
             try:
-                set_issue_runner(argv[2], argv[3], *argv[4:])
+                set_override(field, choices, argv[2], argv[3], *argv[4:])
             except ValueError as error:
                 print(f"agent-desk: {error}", file=sys.stderr)
                 return 2
@@ -505,6 +610,7 @@ def main(argv):
             print("No project here: run this from a checkout of a project agent-desk install recorded.", file=sys.stderr)
             return 1
         pick(int(argv[2]), repo)
+        move_ahead(int(argv[2]), repo)
     elif len(argv) >= 3 and argv[1] == "start-runs" and all(one.isdigit() for one in argv[2:]):
         start_runs([int(one) for one in argv[2:]])
     elif len(argv) in (3, 4) and argv[1] == "unpick" and argv[2] == "--all" and (

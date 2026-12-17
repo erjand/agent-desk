@@ -9,21 +9,22 @@ once, as a failed first attempt is, counts by its newest row of each name.
 The exit status follows `gh pr checks`: 0 when every check passed, 1 when one failed, and 8 while one is queued or
 running. A head with no check yet exits 8 too, unless the project's `.agent-desk.json` sets no `test` command, in which
 case no check will come and it exits 0. `--watch` prints the checks each time they change and returns once none
-waits; when no check of the head appears in NO_CHECK_SECONDS, it says so and exits 1.
+waits; when no check of the head appears in NO_CHECK_SECONDS, it says so and exits 1. The dispatcher doesn't check a
+draft's pushes on its own, so `--watch` on an open draft whose head has no check asks the store for one.
 """
 
-import json
 import subprocess
 import time
-from pathlib import Path
+
+from config import read as read_config
 
 PENDING = ("queued", "running")
 FAILED = ("failed", "timed-out", "lost")
 # A superseded or cancelled check neither passes nor fails its head.
 SKIPPED = ("superseded", "cancelled")
 EXIT = {"passed": 0, "failed": 1, "pending": 8, "untested": 0}
-# A check starts once the branch's head stands still for a minute, so a head that has none after five has no
-# dispatcher queueing it.
+# A check of a ready review's head is queued once the head stands still for a minute, and `--watch` queues one of a
+# draft's at once, so a head that has none after five minutes has no dispatcher queueing it.
 NO_CHECK_SECONDS = 300
 INTERVAL_SECONDS = 10
 
@@ -39,11 +40,7 @@ def head_of(desk, repo, number, checkout):
 
 def has_test_command(checkout):
     """Whether the checkout's config names a test command, as the check runner needs one to queue a check."""
-    try:
-        config = json.loads((Path(checkout) / ".agent-desk.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(config, dict) and bool(str(config.get("test") or "").strip())
+    return bool(str(read_config(checkout).get("test") or "").strip())
 
 
 def verdict(rows):
@@ -78,15 +75,32 @@ def state(desk, repo, number, checkout):
     return branch, head, rows, found
 
 
+def is_open_draft(desk, repo, number):
+    """Whether the review is an open draft, whose pushes the dispatcher checks only when its agent asks."""
+    review = desk.item(repo, number, "review")
+    return review["isDraft"] and review["state"] == "OPEN"
+
+
 def checks(desk, repo, number, checkout, watch=False, interval=INTERVAL_SECONDS, say=print, clock=time.monotonic,
            sleep=time.sleep):
-    """Prints the checks, waiting with `watch` until none is pending, and returns the exit status."""
-    started, shown = clock(), None
+    """
+    Prints the checks, waiting with `watch` until none is pending, and returns the exit status. With `watch`, asks for
+    a check of an open draft's head that has none.
+    """
+    started, shown, asked = clock(), None, set()
     while True:
         branch, head, rows, found = state(desk, repo, number, checkout)
+        if watch and found is None and head and head not in asked and is_open_draft(desk, repo, number):
+            asked.add(head)
+            check = desk.check_ask(repo, branch, head)
+            if check:
+                say(f"Asked for check {check} of draft {branch} at {head[:12]}.")
+                branch, head, rows, found = state(desk, repo, number, checkout)
         text = report(branch, head, rows)
         if found == "untested":
             text += f"\n{repo} sets no test command in .agent-desk.json, so no check runs."
+        elif found is None and not watch and is_open_draft(desk, repo, number):
+            text += "\nA draft's head gets a check when `review checks --watch` asks for one."
         if text != shown:
             say(text)
             shown = text

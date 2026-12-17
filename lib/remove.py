@@ -11,19 +11,22 @@ the step named:
    row, and writes a `project-removed` event naming it, in one transaction.
 2. files: deletes the project's files in the state folder that carry its `<owner>__<repo>` name, as lib/rename.py
    moves them, and the board files the pane once kept in `boards/` under its main checkout's path.
-3. hold: drops the project's mode, slot overrides, and Manual picks from hold.json, and its queued chores from
+3. worktrees: deletes each kept check worktree under ~/.cache/agent-desk/checks/, `<owner>__<repo>-slot-<n>`, with
+   its `.lock` and `.set-up` files, and prunes git's record of it with `git worktree prune`.
+4. hold: drops the project's mode, slot overrides, and Manual picks from hold.json, and its queued chores from
    chore-repeat.json.
-4. projects: drops the project's line from ~/.config/agent-desk/projects.
-5. backup: deletes the backup repository's `<owner>/<repo>/` folder with `git rm` and commits it, so the backup's
+5. projects: drops the project's line from ~/.config/agent-desk/projects.
+6. backup: deletes the backup repository's `<owner>/<repo>/` folder with `git rm` and commits it, so the backup's
    history still holds the project.
 
-It leaves the main checkout, its worktrees, its branches, and its remote alone, and prints the worktrees besides the
-main checkout, so the user can delete them. A rerun after a failure finishes what is left: each step skips what it
-finds done. A name that nothing on the desk holds stops the check. --dry-run opens the store read-only, prints each
-step it would take, and changes nothing.
+It leaves the main checkout, its other worktrees, its branches, and its remote alone, and prints the worktrees
+besides the main checkout and the check slots, so the user can delete them. A rerun after a failure finishes what is
+left: each step skips what it finds done. A name that nothing on the desk holds stops the check. --dry-run opens the
+store read-only, prints each step it would take, and changes nothing.
 """
 
 import json
+import os
 import re
 import shutil
 import sys
@@ -32,12 +35,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import backup  # noqa: E402
+import checks  # noqa: E402
 import chore_repeat  # noqa: E402
 import cutover  # noqa: E402
 import hold  # noqa: E402
 import project_steps  # noqa: E402
 import store  # noqa: E402
-from project_steps import Failed, listed, project_tables, rows_of, state_paths  # noqa: E402
+from project_steps import Failed, listed, project_tables, rows_of, slot_parts, state_paths  # noqa: E402
 
 USAGE = "agent-desk project remove [--dry-run] <owner/repo>"
 # Where the pane kept each checkout's board before it read the local store, which nothing writes any more.
@@ -85,6 +89,7 @@ class Remove(project_steps.Steps):
         self.step("check", self.check)
         self.step("store", self.remove_store)
         self.step("files", self.remove_files)
+        self.step("worktrees", self.remove_slots)
         self.step("hold", self.remove_modes)
         self.step("projects", self.remove_line)
         self.step("backup", self.remove_backup)
@@ -126,6 +131,7 @@ class Remove(project_steps.Steps):
     def leftovers(self):
         """Whether anything outside the store and the projects file still holds the project, as after a failed run."""
         return (any(path.exists() for path in state_paths(self.repo))
+                or bool(checks.slots(self.repo))
                 or bool(self.dropped_modes(hold.status()))
                 or self.repo in queued_chores()
                 or (backup.DATA / ".git").exists() and (backup.DATA / self.repo).exists())
@@ -157,6 +163,18 @@ class Remove(project_steps.Steps):
         for path in found:
             where = path.relative_to(store.STATE)
             self.change(f"delete {where}", f"Deleted {where}", lambda path=path: delete(path))
+
+    def remove_slots(self):
+        numbers = checks.slots(self.repo)
+        if not numbers:
+            self.note(f"Done: {checks.WORK} holds no check slot of {self.repo}.")
+        for slot in numbers:
+            files = checks.slot_files(self.repo, slot)
+            what = f"check slot {slot}'s {slot_parts(files)}, {files[0].name}, from {checks.WORK}"
+            record = os.path.lexists(files[0])
+            self.change(f"delete {what}" + (" and prune its git record" if record else ""),
+                        f"Deleted {what}" + (" and pruned its git record" if record else ""),
+                        lambda files=files: checks.drop_slot(files, self.checkout))
 
     def remove_modes(self):
         if self.dry_run:
@@ -236,7 +254,9 @@ class Remove(project_steps.Steps):
             return
         done = cutover.git(self.checkout, "worktree", "list", "--porcelain")
         paths = [line.split(" ", 1)[1] for line in done.stdout.splitlines() if line.startswith("worktree ")]
-        others = paths[1:] if done.returncode == 0 else []
+        # The worktrees step deletes the check slots, which a dry run leaves.
+        slots = {os.path.realpath(checks.slot_path(self.repo, slot)) for slot in checks.slots(self.repo)}
+        others = [path for path in paths[1:] if os.path.realpath(path) not in slots] if done.returncode == 0 else []
         if not others:
             self.say(f"Left the main checkout at {self.checkout}, which has no other worktrees.")
             return

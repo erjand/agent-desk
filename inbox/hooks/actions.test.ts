@@ -1,8 +1,9 @@
 import { expect, test } from 'claude-code/testing'
 
-import { START_AGENT, askToFix, cancelRequest, checksPassed, closeIssue, closeReview, fixBody, labelBacklog,
+import { START_AGENT, askToFix, cancelRequest, checksPassed, closeIssue, closeReview, failingNote, fixBody,
+  labelBacklog,
   labelReady, listOrderFailure, listSortFailure, markDesigned, markReady, moveBacklogToOpen, moveIdeaToOpen,
-  moveInListOrder, pauseIssue, restartIssue, retryRun, sortListOrder, startChore, unblockIssue, unpauseIssue,
+  moveFailure, moveInListOrder, pauseIssue, restartIssue, retriedName, retryRun, sortListOrder, startChore, unblockIssue, unpauseIssue,
   unpickFailure, unpickIssue, unqueueFailure, unqueueIssue } from './actions.ts'
 import type { Host } from './board.ts'
 import { DESK, DISPATCH, FAILURES, HOLD } from './run.ts'
@@ -102,8 +103,9 @@ test('Fix reads the PR\'s checks from the store and quotes what lib/failures.py 
   async () => {
   const log = '/home/me/.local/state/agent-desk/checks/o__r/7.log'
   const { host, asked, desk } = recording(argv => {
-    if (argv[2] === `exec "${DESK}" review view "$1" --json mergeable,checks`) {
-      return JSON.stringify({ mergeable: 'CONFLICTING', checks: [{ name: 'test', status: 'failed', log }] })
+    if (argv[2] === `exec "${DESK}" review view "$1" --json baseRefName,mergeable,checks`) {
+      return JSON.stringify({ baseRefName: 'main', mergeable: 'CONFLICTING',
+        checks: [{ name: 'test', status: 'failed', log }] })
     }
     return argv[2] === `exec python3 -B ${FAILURES} log "$1"` && argv[4] === log
       ? 'Game/Sprite.cs(12,5): error CS0103\n(3 more lines in the log.)\n' : ''
@@ -120,7 +122,35 @@ test('Fix reads the PR\'s checks from the store and quotes what lib/failures.py 
   // A check that couldn't merge main is a conflict, with no failed test to quote.
   expect(await fixBody(host, {}, { mergeable: 'CONFLICTING', checks: [{ name: 'merge', status: 'failed', log }] }))
     .toMatch(/^This PR has merge conflicts/)
-  expect(await fixBody(host, {}, null)).toMatch(/^This PR has merge conflicts/)
+  // One that can't be read is taken to merge into main.
+  expect(await fixBody(host, {}, null)).toMatch(/^This PR has merge conflicts with main\. Merge main into the branch, /)
+})
+
+test('a failing PR\'s note quotes the line that names its failed test, and Fix the whole excerpt in the log\'s order',
+  async () => {
+  const prose = 'The client reads structured output, fails on refusals, and records usage.'
+  const failed = '        FAIL [   3.054s] (113/241) probe tests::plain_fail'
+  const checks = [{ name: 'test', status: 'failed', log: '/state/checks/o__r/8.log' }]
+  const { host } = recording(argv => (argv[2] === `exec python3 -B ${FAILURES} first "$1"` ? `${failed}\n`
+    : argv[2] === `exec python3 -B ${FAILURES} log "$1"` ? `${prose}\n${failed}\n` : ''))
+  expect(await failingNote(host, {}, { checks }))
+    .toBe('test failed: FAIL [   3.054s] (113/241) probe tests::plain_fail')
+  expect(await fixBody(host, {}, { mergeable: 'MERGEABLE', checks })).toContain(`\`\`\`\n${prose}\n${failed}\n\`\`\``)
+})
+
+test('Fix names the PR\'s own base, whether the PR only conflicts or fails a check too', async () => {
+  const fixOf = async (checks: object[]) => {
+    const { host, asked } = recording(argv => (argv[2]?.includes('review view')
+      ? JSON.stringify({ baseRefName: 'local-desk', mergeable: 'CONFLICTING', checks }) : ''))
+    expect(await askToFix(host, {}, 81)).toBe(true)
+    return asked.at(-1)?.stdin
+  }
+  const footer = '\n\n<sub>Posted from the agent-desk inbox</sub>'
+  expect(await fixOf([])).toBe('This PR has merge conflicts with local-desk. Merge local-desk into the branch, '
+    + `resolve the conflicts, rerun the tests, and commit.${footer}`)
+  expect(await fixOf([{ name: 'test', status: 'failed' }])).toBe('This PR\'s test checks fail.\n\nIt also has merge '
+    + 'conflicts with local-desk. Merge local-desk into the branch, resolve the conflicts, fix the failures, rerun the '
+    + `tests, and commit.${footer}`)
 })
 
 test('Unblock takes an issue off hold and removes its open blockers, read when pressed, in one edit', async () => {
@@ -202,8 +232,10 @@ test('a move in the list order runs list order beside the issue it passes, and a
   const refusing = recording(() => null)
   expect(await moveInListOrder(refusing.host, {}, 12, { before: 9 })).toBe(false)
   expect(await sortListOrder(refusing.host, {}, [12, 9])).toBe(false)
+  expect(moveFailure({ key: 'merging-12', text: '', number: 12, actions: [] }))
+    .toBe("Couldn't move #12 in the merge queue: it may have merged or left the queue.")
   expect(listOrderFailure(12)).toBe("Couldn't move #12 in the list order: it may have closed or been queued.")
-  expect(listSortFailure('Backlog')).toBe("Couldn't sort Backlog; the list shows the store's order.")
+  expect(listSortFailure('Backlog')).toBe("Couldn't sort Backlog. The list shows the store's order.")
 })
 
 test('Unpick drops a queued issue\'s Manual pick through lib/hold.py, which refuses an issue its run claimed',
@@ -246,6 +278,16 @@ test('Restart asks the dispatcher for the failed run again, or else for a fresh 
   // The dispatcher takes the request as Agent-Ready's, which Manual holds for Start, and nothing asks GitHub.
   expect(START_AGENT).toBe(`exec "${DESK}" request agent "$1" --env EVENT=issues $2`)
   expect(asked.flat().some(arg => arg.includes(HOLD))).toBe(false)
+
+  // A stopped row that names its issue's draft starts the issue, not the draft.
+  asked.length = 0
+  expect(await restartIssue(host, { root: '/x' }, { number: 1298, issue: 1297, title: 'Bake the lightmaps' }))
+    .toBe(true)
+  expect(asked).toEqual([['bash', '-c', START_AGENT, '_', '1297', '']])
+
+  // Retry's message names a run of its own by its workflow, and a review's by its agent and not by the review's note.
+  expect(retriedName({ run: -9, note: 'chores', title: 'audit' })).toBe('chores: audit')
+  expect(retriedName({ note: 'agent run failed', title: 'Hang the lamps' })).toBe('agent: Hang the lamps')
 
   const refusing = { run: async () => null } as unknown as Host
   expect(await restartIssue(refusing, { root: '/x' }, { number: 1297, title: 'Bake the lightmaps' })).toBe(false)

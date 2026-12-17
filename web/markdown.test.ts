@@ -128,6 +128,12 @@ test('a reference stays text inside code, a link, an image\'s alt, a word, a pat
     '<p><b>x</b> &amp; &quot;q&quot; <a class="issue-link" href="/item/8">#8</a></p>\n')
 })
 
+test('a section number such as #5.2 stays text, and #5. at the end of a sentence links', () => {
+  assert.equal(render('See 1.4.6.7 #5.2 and #10.3.1.'), '<p>See 1.4.6.7 #5.2 and #10.3.1.</p>\n')
+  assert.equal(render('Fixed in #5.'), '<p>Fixed in <a class="issue-link" href="/item/5">#5</a>.</p>\n')
+  assert.equal(render('#5.2 then #6.'), '<p>#5.2 then <a class="issue-link" href="/item/6">#6</a>.</p>\n')
+})
+
 test('an image from another host becomes a link with its alt text, so the page fetches nothing from it', () => {
   assert.equal(render('![shot](https://example.com/a.png "Shot")'),
     '<p><a href="https://example.com/a.png">shot</a></p>\n')

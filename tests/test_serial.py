@@ -14,6 +14,10 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import store  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_work_scripts import fail_store_read  # noqa: E402
+
 REPO = "o/r"
 
 
@@ -26,7 +30,7 @@ class SerialCase(unittest.TestCase):
         (self.checkout / ".git").mkdir(parents=True)
         (self.checkout / ".agent-desk.json").write_text("{}")
         # Anything that reaches GitHub fails the test.
-        fakes = root / "fakes"
+        self.fakes = fakes = root / "fakes"
         fakes.mkdir()
         (fakes / "gh").write_text("#!/bin/sh\necho \"gh $*\" >&2\nexit 1\n")
         (fakes / "gh").chmod(0o755)
@@ -77,6 +81,16 @@ class ClaimTest(SerialCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(self.item(number)["status"], "in-progress")
             self.assertEqual(self.notes(number), [])
+
+    def test_a_claim_that_cannot_read_the_issues_in_progress_or_queued_does_not_take_the_slot(self):
+        for status in ("in-progress", "queued"):
+            with self.subTest(status=status):
+                number = self.issue("open", labels=["serial:web"])
+                fail_store_read(self.fakes, f"issue list --status {status}")
+                done = self.serial("claim", str(number))
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("database is locked", done.stderr)
+                self.assertEqual(self.item(number)["status"], "open")
 
     def test_a_fresh_start_with_an_open_blocker_waits_and_says_so_once(self):
         blocker = self.issue()

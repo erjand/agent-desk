@@ -14,6 +14,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 
+import { logFailed } from './log.ts'
 import { renderMarkdown } from './markdown.ts'
 import { childEnv, DESK_HOME, desks } from './state.ts'
 
@@ -102,12 +103,18 @@ export function claudeCommand(env: NodeJS.ProcessEnv = process.env): string {
 /**
  * The account a turn bills, as lib/account.py's `chat` verb reads the setting, with the flags that bill it: none on
  * `subscription`, and on `api` the --settings whose apiKeyHelper reads the key's file. Says why instead, without the
- * key, when the account is `api` and no key is set, when the API budget holds new runs, or when the script fails.
+ * key, when the account is `api` and no key is set, when the API budget holds new runs, or when the script fails. A
+ * failure logs an entry to the journal.
  */
-export function accountFlags(env: NodeJS.ProcessEnv): Promise<{ account: string; args: string[] } | { error: string }> {
+function accountFlags(env: NodeJS.ProcessEnv): Promise<{ account: string; args: string[] } | { error: string }> {
   return new Promise(resolve => {
-    execFile('python3', ['-B', join(DESK_HOME, 'lib', 'account.py'), 'chat'], { env, timeout: 30_000 },
+    const argv = ['python3', '-B', join(DESK_HOME, 'lib', 'account.py'), 'chat']
+    const started = Date.now()
+    execFile(argv[0] ?? '', argv.slice(1), { env, timeout: 30_000 },
       (error, stdout, stderr) => {
+        if (error) {
+          logFailed(argv, undefined, started, error, stderr)
+        }
         const [account = '', settings = ''] = stdout.split('\n')
         if (error || !account) {
           resolve({ error: stderr.trim().replace(/^agent-desk: /, '') || `lib/account.py failed: ${error?.message}` })
@@ -122,17 +129,18 @@ export function accountFlags(env: NodeJS.ProcessEnv): Promise<{ account: string;
  * Records a turn in lib/budget.py's ledger of Chat turns: its session, the account it billed, and `cost`, the
  * total_cost_usd its `result` event reported, which counts the session so far when the turn resumed it. Every turn
  * goes in, on either account, so the ledger knows each session's total before the turn. A failure leaves the turn out
- * of the month's API spend and says so in the server's log.
+ * of the month's API spend and logs an entry to the journal, whose argv names the session, account, and cost.
  */
-export function recordCost(session: string, account: string, cost: number, env: NodeJS.ProcessEnv): Promise<void> {
+function recordCost(session: string, account: string, cost: number, env: NodeJS.ProcessEnv): Promise<void> {
   return new Promise(resolve => {
-    execFile('python3', ['-B', join(DESK_HOME, 'lib', 'budget.py'), 'record', session, account, String(cost)],
-      { env, timeout: 30_000 }, error => {
-        if (error) {
-          console.error(`agent-desk: a Chat turn's cost of ${cost} dollars went unrecorded: ${error.message}`)
-        }
-        resolve()
-      })
+    const argv = ['python3', '-B', join(DESK_HOME, 'lib', 'budget.py'), 'record', session, account, String(cost)]
+    const started = Date.now()
+    execFile(argv[0] ?? '', argv.slice(1), { env, timeout: 30_000 }, (error, _stdout, stderr) => {
+      if (error) {
+        logFailed(argv, undefined, started, error, stderr)
+      }
+      resolve()
+    })
   })
 }
 
@@ -150,7 +158,7 @@ function firstLine(text: string): string {
  * program, past a `)"` that closes the heredoc's `$(...)` and a `&&` that chains it, or the first line when no such
  * line follows.
  */
-export function commandLine(command: string): string {
+function commandLine(command: string): string {
   const [first = '', ...rest] = command.trim().split(/\r\n|\r|\n/)
   const ends = [...first.matchAll(HEREDOC)]
     .map(found => ({ dash: found[1] !== '', word: found[2] || found[3] || found[4] }))
@@ -275,9 +283,10 @@ function typedOf(text: string): string {
 }
 
 /**
- * The chat's items from a session's transcript: each message the person sent, with what they had selected, and each
- * stretch of Claude's reply and tool call. A skill's instructions, a tool's result, a compacted summary, and a
- * subagent's work are left out, as the chat showed none of them.
+ * The chat's items from a session's transcript: each message the person sent, with what they had selected, each
+ * stretch of Claude's reply and tool call, and each failed request's error as a red note. A skill's instructions, a
+ * tool's result, a compacted summary, a subagent's work, and Claude Code's other messages of its own are left out, as
+ * the chat showed none of them.
  */
 export function transcriptItems(text: string): ChatItem[] {
   const items: ChatItem[] = []
@@ -305,6 +314,11 @@ export function transcriptItems(text: string): ChatItem[] {
       const { text: typed, context } = messageOf(typedOf(said))
       desk = context?.desk ?? desk
       items.push({ role: 'you', text: typed, context })
+    } else if (entry.type === 'assistant' && synthetic(message)) {
+      const said = contentText(message?.content)?.trim()
+      if (entry.isApiErrorMessage && said) {
+        items.push({ role: 'note', text: `Claude Code: ${said}`, error: true })
+      }
     } else if (entry.type === 'assistant' && Array.isArray(message?.content)) {
       for (const block of message.content as { type?: string; text?: string; name?: unknown; input?: unknown }[]) {
         if (block.type === 'text' && block.text?.trim()) {
@@ -318,6 +332,14 @@ export function transcriptItems(text: string): ChatItem[] {
   return items
 }
 
+/**
+ * Whether an assistant message is Claude Code's own instead of Claude's, such as the error it writes when it can't make
+ * a request. Its model reads `<synthetic>`.
+ */
+function synthetic(message: unknown): boolean {
+  return (message as { model?: unknown } | undefined)?.model === '<synthetic>'
+}
+
 /** A turn's reading of its stream: the text blocks streamed that no whole assistant event has carried yet. */
 export type StreamTurn = { streamed: number; desk: string | undefined; result: boolean; session: string | null }
 
@@ -325,7 +347,8 @@ export type StreamTurn = { streamed: number; desk: string | undefined; result: b
  * Applies one stream-json event of a turn to the chat's items, returning the index of the first item it changed, or
  * null for none. A text block's deltas grow a Claude item as they come; the whole assistant event that follows each
  * block adds what no delta carried, such as a tool call's line, or text from a stream without partial messages. A
- * result that failed adds a note with its error.
+ * result that failed adds a note with its error. Claude Code's own assistant message, which carries the same error
+ * when a request fails, adds nothing, so the error shows once, as the note.
  */
 export function applyEvent(items: ChatItem[], turn: StreamTurn, event: Record<string, unknown>): number | null {
   if (typeof event.session_id === 'string') {
@@ -351,7 +374,7 @@ export function applyEvent(items: ChatItem[], turn: StreamTurn, event: Record<st
     }
     return null
   }
-  if (event.type === 'assistant') {
+  if (event.type === 'assistant' && !synthetic(event.message)) {
     const blocks = ((event.message ?? {}) as { content?: unknown }).content
     const from = items.length
     for (const block of Array.isArray(blocks) ? blocks : []) {

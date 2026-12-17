@@ -45,5 +45,5 @@ test('the notice says to restart the server once its code differs from what the 
   assert.equal(codeNotice(started, null), null)
   assert.equal(codeNotice(null, started), null)
   write('inbox/hooks/board.ts', 'board(3)\n')
-  assert.equal(codeNotice(started, await codeDigest(root)), 'Restart the web server.')
+  assert.equal(codeNotice(started, await codeDigest(root)), 'Restart the web server to load the new code.')
 })

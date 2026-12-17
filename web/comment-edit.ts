@@ -28,10 +28,10 @@ export async function editComment(desk: Desk, sent: { number?: unknown; id?: unk
   const id = Number(sent.id)
   const number = Number(sent.number)
   if (!Number.isInteger(id) || id <= 0 || typeof sent.body !== 'string' || typeof sent.version !== 'string') {
-    return { status: 400, error: 'an edit names a comment, its new text, and the version it replaces' }
+    return { status: 400, error: 'an edit needs the comment, its new text, and the version it replaces' }
   }
   if (sent.body.length > MAX_COMMENT) {
-    return { status: 400, error: `a comment holds at most ${MAX_COMMENT} characters` }
+    return { status: 400, error: `a comment can be up to ${MAX_COMMENT} characters long` }
   }
   const comment = storedComment(desk.repo, id)
   const item = comment === null || comment.number !== number ? null : storedItem(desk.repo, number)

@@ -6,8 +6,8 @@
     python3 backup.py install            writes and enables agent-desk-backup.timer
     python3 backup.py restore --from <repository | snapshot> --to <state folder>
 
-The backup repository is AGENT_DESK_DATA, or ~/dev/repo/agent-desk-data, and the first backup creates it when the
-folder is missing or empty. Each item becomes `<owner>/<repo>/<number>.json`, beside a `project.json` and a
+The backup repository is AGENT_DESK_DATA, or ~/dev/repo/agent-desk-data, and the first backup creates it with mode
+0700 when the folder is missing or empty. Each item becomes `<owner>/<repo>/<number>.json`, beside a `project.json` and a
 `label_colors.json` that maps each label's name to its color, all written with sorted keys so an unchanged item or set
 of colors leaves its file as it was. A backup never deletes a file, so a run against an empty database commits
 nothing. It pushes to `origin`, or the repository's only remote, at most once an hour; a push that fails prints a
@@ -150,7 +150,9 @@ def ready(folder):
     if folder.exists() and any(folder.iterdir()):
         raise BackupError(f"{folder} holds files but isn't a git repository. Point AGENT_DESK_DATA at a repository, "
                           "or at a missing or empty folder.")
-    folder.mkdir(parents=True, exist_ok=True)
+    # The repository holds every project's issues, private projects beside public ones, so only its owner may enter
+    # it, as with the state folder.
+    store.make_private(folder)
     git(folder, "init", "--quiet")
     return True
 

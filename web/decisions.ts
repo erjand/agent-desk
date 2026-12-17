@@ -12,7 +12,7 @@ type DecisionOption = { letter: string; label: string; pick: boolean; html: stri
  * One numbered decision: its number and question as text, `head`, the HTML of its heading and the context under it,
  * its options, and `after`, the HTML of anything between its options and the next decision.
  */
-export type Decision = { number: number; question: string; head: string; options: DecisionOption[]; after: string }
+type Decision = { number: number; question: string; head: string; options: DecisionOption[]; after: string }
 
 /**
  * A `## Decisions Needed` section: the anchor an answer links it by, the words an answer names its place with, its

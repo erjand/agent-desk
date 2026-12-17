@@ -137,12 +137,16 @@ class SampleTest(unittest.TestCase):
         self.assertFalse(run_stall.desk_command([]))
 
     def test_a_process_counts_the_cpu_of_the_children_it_reaped(self):
-        # The shell's child spins for a moment and exits before the sample, as a test runner's short tests do.
+        # The shell's child spins for 0.3 s of CPU time and exits before the sample, as a test runner's short tests
+        # do. The child counts CPU time rather than wall time, and the shell prints a line once it has reaped the
+        # child, so the bound holds on a machine whose other processes keep the CPUs busy.
         shell = subprocess.Popen(["bash", "-c", f'"{sys.executable}" -c "'
-                                 'import time\nend = time.time() + 0.3\nwhile time.time() < end: pass"; sleep 30'])
+                                 'import time\nwhile time.process_time() < 0.3: pass"; echo reaped; sleep 30'],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(shell.stdout.close)
         self.addCleanup(shell.wait)
         self.addCleanup(shell.kill)
-        time.sleep(0.6)
+        self.assertEqual(shell.stdout.readline(), "reaped\n")
         ticks, desk = run_stall.sample([shell.pid])
         self.assertGreaterEqual(sum(ticks.values()), 0.2 * TICKS)
         self.assertFalse(desk)
@@ -153,8 +157,10 @@ class SampleTest(unittest.TestCase):
         self.addCleanup(sleeper.kill)
         self.assertEqual(run_stall.sample([sleeper.pid], skip={sleeper.pid}), ({}, False))
         self.assertEqual(run_stall.sample([sleeper.pid])[1], False)
-        runtime = tempfile.mkdtemp()
-        env = {**os.environ, "XDG_RUNTIME_DIR": runtime, "XDG_STATE_HOME": tempfile.mkdtemp(),
+        # Registered before the processes, so the folders go after the cleanups that stop them.
+        runtime = self.enterContext(tempfile.TemporaryDirectory())
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        env = {**os.environ, "XDG_RUNTIME_DIR": runtime, "XDG_STATE_HOME": state,
                "AGENT_DESK_GPU_SLOTS": "1", "AGENT_DESK_RUN": ""}
         holder = subprocess.Popen(["bash", str(LIB / "gpu.sh"), "--", "sleep", "30"], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

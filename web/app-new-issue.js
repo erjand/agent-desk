@@ -5,7 +5,7 @@
 // the form and opening it again shows it.
 import { html } from './vendor/preact-htm.js'
 import { MarkdownBox } from './app-edit.js'
-import { LabelPicker, UNOFFERED } from './app-parts.js'
+import { CloseButton, LabelPicker, UNOFFERED } from './app-parts.js'
 import { deskOf, draw, emptyDraft, listedCard, pickTab, post, rememberFolds, select, toast, ui } from './app-state.js'
 
 // The key the body's draft, its preview, and whether it previews go under in drafts, previewing, and rendered.
@@ -124,12 +124,12 @@ function addTyped() {
     return
   }
   if (UNOFFERED.has(name)) {
-    toast(`The form doesn't add ${name} as a label; ${name === 'agent-ready' ? 'check Agent-Ready below'
-      : 'a run sets it'}.`)
+    toast(`The form doesn't add ${name} as a label. ${name === 'agent-ready' ? 'Check Agent-Ready below instead'
+      : 'agent-desk adds it during a run'}.`, 'error')
     return
   }
   if (/[\p{Cc},]/u.test(name)) {
-    toast('A label is a name on one line, without commas.')
+    toast('A label fits on one line and can\'t hold commas.', 'error')
     return
   }
   form.typed = ''
@@ -169,7 +169,7 @@ export async function createNewIssue() {
   if (ui.tab !== 'all' && ui.tab !== desk) {
     pickTab(desk)
   }
-  toast(`${project}: created #${sent.number}.`)
+  toast(`${project}: created #${sent.number}.`, 'success')
   if (!showCreated()) {
     draw()
   }
@@ -204,13 +204,6 @@ function focusTitle(node) {
   }
 }
 
-function CloseForm() {
-  return html`<button type="button" class="close-detail" title="Close (Esc)" aria-label="Close"
-    onClick=${closeNewIssue}>
-    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
-      stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button>`
-}
-
 /**
  * The New Issue form in the panel. Create waits for a title; Ctrl+Enter creates from any of its fields, and Esc,
  * Cancel, or the X closes the form and keeps its draft.
@@ -230,7 +223,8 @@ export function NewIssue() {
     }
   }}>
     <div class="gh-header">
-      <div class="gh-title"><h1>New Issue</h1><div class="actions"><${CloseForm} /></div></div>
+      <div class="gh-title"><h1>New Issue</h1><div class="actions"><${CloseButton} title="Close (Esc)"
+        onClick=${closeNewIssue} /></div></div>
     </div>
     <label class="field"><span class="field-name">Project</span>
       <select value=${form.desk ?? ''} disabled=${form.creating}

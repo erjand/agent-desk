@@ -5,16 +5,19 @@
 `agent-desk board --json` is the one command the pane and the web page run on each refresh. It prints what
 Store.board reads from the local store: the open issues with their workflow states, labels, blockers, sub-issues,
 and places in the start order or the list order, the open reviews with their checks and whether they merge with their bases,
-each ready one's passed check with `behind`, how many merges its base took since the commit the check merged, the
-newest merges, and the runs, each that waits with the gate that holds it and why, and each that works and stalls with `stalled`, as
-lib/run_stall.py saves it, with `checks`, the branch checks running now, `waitingChecks`, the queued branch checks the
-dispatcher holds with the gate and why, and `slots`, the project's slots of each kind as lib/run_units.py's slots_of
-reads them from its `.agent-desk.json` and the overrides `agent-desk slots` sets. Beside those it prints, each from a file another command saved:
+each ready one's passed check with `behind`, how many merges its base took since the commit the check merged, and each
+check that ran out of time before a test failed with `timeouts`, how many of its head's did in a row, or replaced by its
+first attempt when that one failed, the newest merges, and the runs, each that waits with the gate that holds it and
+why, and each that works and stalls with `stalled`, as lib/run_stall.py saves it, with `checks`, the branch checks
+running now, `waitingChecks`, the queued branch checks the dispatcher holds with the gate and why, and `slots`, the
+project's slots of each kind as lib/run_units.py's slots_of reads them from its `.agent-desk.json` and the overrides
+`agent-desk slots` sets. Beside those it prints, each from a file another command saved:
 
 - `queue`: the merge queue and the reviews that left it, as the last `agent-desk merges` tick or change saved it,
-  with `ahead`, how many commits main holds that origin's main lacks, `push`, the push queue's state, and
-  `agentBranches`, how many agent branches match origin and how many wait, which lib/pushes.py reads from git and its
-  own saved state;
+  and while it holds reviews, each check slot's holder, the checks that wait for a slot, and main's last move, as
+  lib/check_slots.py describes them, with `ahead`, how many commits main holds that origin's main lacks, `push`, the
+  push queue's state, and `agentBranches`, how many agent branches match origin and how many wait, which
+  lib/pushes.py reads from git and its own saved state;
 - `backup`: how the last backup of the store went, as lib/backup.py saved it beside the database, or null before the
   first, the same for every project;
 - `fixes`: what each conflicting PR's automatic fix waits on, as the last `agent-desk fixes` status or tick saved it;
@@ -44,8 +47,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backup  # noqa: E402
 import budget  # noqa: E402
 import config  # noqa: E402
+import failures  # noqa: E402
 import fixes  # noqa: E402
 import hold  # noqa: E402
+import landing  # noqa: E402
 import merges  # noqa: E402
 import pushes  # noqa: E402
 import run_stall  # noqa: E402
@@ -142,6 +147,22 @@ def with_behind(checkout, reviews):
     return shaped
 
 
+def with_timeouts(desk, repo, reviews):
+    """
+    The reviews, each check that ran out of time before a test failed with `timeouts`, how many of its head's checks
+    did in a row, or replaced by its first attempt when that one failed, as lib/failures.py's telling_checks picks it.
+    """
+    shaped = []
+    for review in reviews:
+        if any(check["status"] == "timed-out" for check in review.get("checks") or []):
+            where = (desk, repo, review["branch"], review["head"])
+            late = failures.timeouts(*where)
+            review = {**review, "checks": [{**check, "timeouts": late} for check in review["checks"]] if late
+                      else failures.telling_checks(*where, review["checks"])}
+        shaped.append(review)
+    return shaped
+
+
 def with_stalls(runs):
     """The runs, each running one that lib/run_stall.py flags as stalled with its stall as `stalled`."""
     return [{**run, "stalled": stall} if run.get("status") == "running" and (stall := run_stall.read(run["id"]))
@@ -155,11 +176,13 @@ def read(desk, repo, now=None):
     origin = pushes.shown(checkout, repo, now) if checkout else None
     board = desk.board(repo, now)
     state = hold.status()
+    queue = merges.load(merges.state_path(repo), int(now))
     return {**board, "runs": with_stalls(board.get("runs", [])),
-            "reviews": with_behind(checkout, board.get("reviews", [])),
+            "reviews": with_timeouts(desk, repo, with_behind(checkout, board.get("reviews", []))),
             "slots": run_units.slots_of(config.read(checkout) if checkout else {}, hold.slot_override(state, repo)),
             "checks": running_checks(desk, repo), "waitingChecks": waiting_checks(desk, repo),
-            "queue": merges.shown(merges.load(merges.state_path(repo), int(now)), origin),
+            "queue": merges.shown(queue, origin, merges.slot_facts(checkout, repo, queue, desk, now),
+                                  landing.sync_hold(checkout) if checkout else None),
             "fixes": fixes.saved_plan(repo), "hold": hold_status(), "chores": saved_chores(repo),
             "account": budget.summary(state, desk, now), "backup": backup.saved(store.DATABASE),
             "at": time.strftime("%H:%M %z", time.localtime(now)), "machine": machine(),

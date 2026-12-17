@@ -345,14 +345,32 @@ test('a transcript reads back as the chat showed it, leaving out skills\' text, 
 test('a stream without partial messages still shows the reply\'s text, and a failed result its error', () => {
   const items: ChatItem[] = []
   const turn: StreamTurn = { streamed: 0, desk: 'yard', result: false, session: null }
-  assert.equal(applyEvent(items, turn, { type: 'assistant', message: { content: [{ type: 'text', text: 'Hi.' }] } }),
-    0)
+  assert.equal(applyEvent(items, turn, { type: 'assistant', message: { model: 'claude-opus-5-5',
+    content: [{ type: 'text', text: 'Hi.' }] } }), 0)
   assert.equal(applyEvent(items, turn, { type: 'system', subtype: 'init', session_id: 'abc' }), null)
   assert.equal(turn.session, 'abc')
   assert.equal(applyEvent(items, turn, { type: 'result', is_error: true, subtype: 'error_max_turns' }), 1)
   assert.deepEqual(items, [reply('Hi.'), { role: 'note', text: 'Claude Code: the reply ended with error_max_turns',
     error: true }])
   assert.equal(turn.result, true)
+})
+
+test('a request that fails shows its error once, as a red note, and so does the transcript after a reload', () => {
+  const failed = { type: 'assistant', is_api_error_message: true, error: 'authentication_failed',
+    message: { model: '<synthetic>', content: [{ type: 'text', text: 'Not logged in · Please run /login' }] } }
+  const items: ChatItem[] = []
+  const turn: StreamTurn = { streamed: 0, desk: 'yard', result: false, session: null }
+  assert.equal(applyEvent(items, turn, failed), null)
+  assert.equal(applyEvent(items, turn, { type: 'result', subtype: 'success', is_error: true,
+    result: 'Not logged in · Please run /login' }), 0)
+  const note = { role: 'note', text: 'Claude Code: Not logged in · Please run /login', error: true }
+  assert.deepEqual(items, [note])
+  const lines = [
+    { type: 'user', message: { content: 'hi' } },
+    { type: 'assistant', isApiErrorMessage: true, message: failed.message },
+    { type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } },
+  ].map(line => JSON.stringify(line)).join('\n')
+  assert.deepEqual(transcriptItems(lines), [{ role: 'you', text: 'hi', context: null }, note])
 })
 
 // The cases of tests/test_agent_log.py's SummarizeTests, so the chat's tool lines read as the Agent Log's.

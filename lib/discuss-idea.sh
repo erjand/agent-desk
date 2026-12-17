@@ -12,8 +12,6 @@
 # desk_stopped.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 discuss_idea_main() {
     issue=${1:?usage: agent-desk discuss-idea <issue>}
     if [[ ! $issue =~ ^[0-9]+$ ]]; then
@@ -64,9 +62,11 @@ discuss_idea_main() {
     desk_note issue "$issue" "A discussion run started on this idea$taking$run_link. \
 $(desk_takeover_note "$dest" "${resumed:-$session}" " while it runs")"
 
-    # Removes the scratch worktree on exit, including at the time limit.
+    # Removes the scratch worktree on exit, including after a stop, as Cancel or the time limit does. The TERM trap
+    # waits for the command that runs, then ends the script with the same signal, since systemd counts an exit with 143
+    # as a failure and not as a cancelled run.
     trap discuss_end EXIT
-    trap 'exit 143' TERM
+    trap 'trap - TERM; kill -TERM $$' TERM
     desk_scratch_add "$dest"
 
     status=0

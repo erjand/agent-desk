@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
+import { JOURNAL_HINT } from './log.ts'
 import { loop, rebuild } from './server.ts'
 import { postTo } from './server-fixture.ts'
 import { desks, host } from './state.ts'
@@ -198,7 +199,7 @@ test('the Queued heading\'s Sort sorts the project\'s start order in the store, 
       '--top'], { env: { ...process.env, AGENT_DESK_HOME: join(import.meta.dirname, '..') }, stdio: 'pipe' })
     refuse = true
     assert.equal(await sort(), 202)
-    assert.deepEqual(failed, ['Couldn\'t sort the start order; the list shows the store\'s order.'])
+    assert.deepEqual(failed, [`Couldn't sort the start order. The list shows the store's order. ${JOURNAL_HINT}`])
     assert.deepEqual(keys(), ['queued-4', 'queued-1', 'queued-3', 'queued-2'])
     // A project with fewer than two queued or waiting issues has no order to sort, and the server sends nothing.
     const sent = asked.length
@@ -296,7 +297,8 @@ test('a drop in Backlog or Open moves its issue beside another of the group in t
     }
     assert.equal(await drop('backlog-3', { after: 4 }), 202)
     assert.deepEqual(asked, ['list order 3 --after 4'])
-    assert.deepEqual(failed, ['Couldn\'t move #3 in the list order: it may have closed or been queued.'])
+    assert.deepEqual(failed, ['Couldn\'t move #3 in the list order: it may have closed or been queued. '
+      + JOURNAL_HINT])
     assert.deepEqual(backlog(), ['backlog-1', 'backlog-2', 'backlog-3'])
   } finally {
     host.run = real
@@ -369,7 +371,7 @@ test('the Sort button of Open, Blocked, Needs Design, Backlog, or Ideas puts the
     // A sort the store refuses toasts with the group's heading, and the list shows the store's order.
     refuse = true
     assert.equal(await sort('idea'), 202)
-    assert.deepEqual(failed, ['Couldn\'t sort Ideas; the list shows the store\'s order.'])
+    assert.deepEqual(failed, [`Couldn't sort Ideas. The list shows the store's order. ${JOURNAL_HINT}`])
     assert.deepEqual(ideas(), ['idea-3', 'idea-2', 'idea-1'])
   } finally {
     host.run = real

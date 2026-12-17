@@ -3,102 +3,112 @@
 # See README.md beside bin/. Each command runs from a checkout of the project.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 agent_desk_main() {
     lib=$(cd "$(dirname "$(readlink -f "$0")")/../lib" && pwd)
     usage() {
         cat >&2 <<'USAGE'
 usage: agent-desk <command> [args]
   --version                     print the version of agent-desk this checkout holds
-  install [<owner/repo>]        set up the current project: its config and its place on this machine and in the store;
-                                name it when its config sets "host": "none" and its origin is a path or missing
+  install [<owner/repo>]        set up the current project's config and add the project to this machine and the store.
+                                Name the project when its config sets "host": "none" and its origin is a path or missing
   doctor                        check the machine and the current project, and say how to fix what's missing
   work-issue <n>                work issue n with a headless agent, as the dispatcher does
-  discuss-idea <n>              answer the newest comment on idea n with a headless agent, changing no code
-  start <n>                     claim issue n for this session, create its worktree, and post the session
-  serial claim <n> | release    take or hand on the slot one serial issue works in at a time
-  worktree <slug> [base]        create ../<repo>-<slug> on agent/<slug> from the local base or main, set up
+  discuss-idea <n>              answer the newest comment on idea n with a headless agent, without changing code
+  start <n>                     claim issue n for this session, ready its worktree, and post a note naming the session
+  serial claim <n> | release    take the serial slot for issue n, or give it back. Only one serial issue runs at a time
+  worktree <slug> [base]        create and set up ../<repo>-<slug> on agent/<slug>, from the local base or main
   worktree --teardown <slug>    run worktree.teardown in ../<repo>-<slug> before you remove it yourself
+  worktree --pool <slug> [base] check agent/<slug> out as a run does, in a pooled worktree unless one has it, such as
+                                to play an older review, and hold it while the calling shell lives
   clean <agent/slug> <merged>   clean up after an agent review merges or closes, as the dispatcher does
-  sweep                         remove the finished agent worktrees and saved agent branches, as the dispatcher
-                                does each hour
+  sweep                         remove finished agent worktrees and saved agent branches, as the dispatcher does
+                                every hour
   release <n> <cancelled|failure> [--discussion]
                                 hand issue n back after its run ended without a report, as the dispatcher does
   chores [status | tick]        show the project's chores, or start the most overdue one
   chores on | off | tick-all    turn the timer that ticks every project's chores on or off, or tick them all
   chores rename <old> <new> [-R <owner/repo> | --all]
-                                move a chore's runs and ledger to a new skill name, and rename it in the config
-                                through the schedule review, in one project or in every one that names it
+                                rename a chore's skill and move its runs and ledger to the new name. The config
+                                changes through the schedule review. With --all, rename it in each project that
+                                names it
   chore <skill> [n | forever | stop]   start a chore now, n times or until stopped, or stop its queue
   run-chore <skill>             run a chore with a headless agent, as the dispatcher does
   work-pr <pr>                  send an agent back to an agent/<slug> review with REQUEST, as the dispatcher does
-  fixes [status | tick]         show the reviews that conflict with main or whose checks main broke, or ask for fixes
+  fixes [status | tick]         show reviews that conflict with main or whose checks main broke, or ask for fixes
   fix <pr>                      resolve a PR's conflicts with main, or fix its failed checks, with a headless agent
-  merges [status | add <n>... | remove <n>... | tick]   merge queued reviews in local git, each tested against main
+  merges [status | add <n>... | remove <n>... | tick | sync | resume]
+                                merge queued reviews in local git, each tested against main
   pushes [status | tick]        show how far main is ahead of origin, or push main and the agent branches
   shots [--comment] <review> <picture>...   save screenshots for a review and print the Markdown that shows them
   gpu [--exclusive] -- <command> [args...]
-                                run a command while it holds one of the machine's GPU slots, or with --exclusive all
+                                run a command while it holds one of the machine's GPU slots, or all of them with
+                                --exclusive
   gpu slots [<n>] [--min-free-vram <GB>]
                                 print the GPU slot count, the VRAM a second slot needs, and who holds each slot, or
-                                set them machine-wide
-  gpu status                    print what gpu slots prints, then the last day's waits by checkout
+                                set the count and VRAM for the whole machine
+  gpu status [--hours <n>] [--json]
+                                print what gpu slots prints, then the last day's waits and holds by checkout and
+                                by project
   issue <verb> [args]           file, view, list, comment on, edit, close, reopen, or delete an issue in the local store
   review <verb> [args]          open, view, list, diff, comment on, edit, ready, close, or merge a review in the local store
-  label edit <name> --color <hex> | list   set a label's color in the local store, or list the colors
+  label edit <name> --color <hex> | list | delete <name>
+                                set a label's color in the local store, list the colors, or delete a label no
+                                issue or review carries
   queue order [<n> --up | --down | --top | --bottom | --to <place> | --sort]
-                                print the order queued and waiting issues start in, move issue n up, down, to the
-                                top or bottom, or to a place from 1, or --sort it: the issues that can start now, then the rest
+                                print the order queued and waiting issues start in, or move issue n up, down, to
+                                the top or bottom, or to a place counted from 1. --sort puts the issues that can
+                                start now first
   list order [<n> --before <m> | --after <m> | --top | --bottom | --reset <n>...]
-                                print the hand-set order of the open issues outside the start order, move issue n
-                                right above or below issue m or to the top or bottom, or deal the places of the
-                                issues named back out among them by number
-  board [--json]                print everything the inbox's board shows of the project, without asking GitHub
+                                print the hand-set order of open issues outside the start order, or move issue n
+                                just above or below issue m, or to the top or bottom. --reset reorders the named
+                                issues by number within the places they hold
+  board [--json]                print what the inbox's board shows for the project, without asking GitHub
   import <owner/repo>           copy a GitHub project's issues, PRs, comments, labels, and links into the local store
   cutover [--dry-run] [--issues-off] <owner/repo> | --all
                                 move a project, or every project, from GitHub to the local store for good
   cutover --undo [--dry-run] <owner/repo>
                                 turn GitHub back on for a project and list what was filed locally since
-  project list [--json]         print each project on this machine's desk and its main checkout, a line each
+  project list [--json]         print the projects on this machine's desk and their main checkouts, one per line
   project rename [--dry-run] <owner/repo> <new owner/repo>
                                 move a project's issues, reviews, state, checkout origin, and backup to a new name
   project remove [--dry-run] <owner/repo>
-                                take a project off this machine's desk: its store rows, state, mode, line in the
-                                projects file, and backup folder, leaving its checkout and worktrees
-  backup [snapshot | install]   commit every item to the backup repository, snapshot the database, or turn on the
+                                take a project off this machine's desk. This removes its store rows, state, mode,
+                                line in the projects file, and backup folder, and keeps its checkout and worktrees
+  backup [snapshot | install]   commit the store to the backup repository, snapshot the database, or turn on the
                                 timer that does both
   restore --from <repository | snapshot> --to <state folder>
-                                rebuild the store's database from a backup in a folder that has none
+                                rebuild the store's database from a backup in a folder with no database yet
   dispatch [install | off | status]   turn on or off the service that starts requested runs as systemd units
   request <kind> <target> [--benchmark]   ask the dispatcher for an agent, chore, or fix run
-  request --cancel <run>        cancel one run request that still waits, leaving every other run alone
+  request --cancel <run>        cancel a run request that hasn't started. Other runs keep going
   pause <n> | unpause <n> [-R <owner/repo>]
-                                stop the agent run on issue n and put the issue on hold, or queue a held issue
-                                again at the top of the start order, where its next run takes up the session
+                                pause stops the agent run on issue n and puts the issue on hold. unpause queues it
+                                again at the top of the start order, and its next run resumes the session
   stop-command <n> [-R <owner/repo>]
-                                end the command issue n's agent run waits on, and leave the run going with the
-                                command's failure
+                                end the command that issue n's agent run is waiting on. The run keeps going and
+                                sees the command fail
   web [on | off | status | run [<owner/repo>...]]
-                                serve every project's inbox to a browser at http://127.0.0.1:7480, or with run
-                                only the projects named
+                                serve every project's inbox to a browser at http://127.0.0.1:7480. With run, serve
+                                only the named projects
   auto | manual | hold [<owner/repo>]
-                                start every new run, start only the issues you pick, or hold new runs, in every
-                                project or in one
+                                start new runs on their own, start only the issues you pick, or hold new runs, in
+                                every project or in one
   unpick <n> | --all [<owner/repo>]
-                                drop issue n's Manual pick, in the current project or the one named, so its run
-                                waits for Start again; with --all, every project's picks, or the one named
-  resume                        go back to the mode the desk was in before Hold
-  slots [<owner/repo>] [<kind>=<n>... | --reset [<kind>...]]
-                                print each project's slots, or override the current project's or the named one's
-                                agent, chore, fix, check, or benchmark slots, or drop the overrides
+                                drop issue n's Manual pick in the current project or the named one, so its run
+                                waits for Start again. With --all, drop every project's picks, or the named one's
+  resume                        go back to the mode the desk was in before Hold. Exits 1 and changes nothing
+                                when the desk isn't on Hold
+  slots [<owner/repo>] [<kind>=<n>... | worktree=worktrees|branch | --reset [<kind>...]]
+                                print the projects' slots, or override the agent, chore, fix, check, or benchmark
+                                slots of the current project or the named one, or its worktree mode. --reset drops
+                                the overrides
   usage-limit [<0-100> | on | off]
-                                show the weekly plan-usage limit that holds new runs on every project, or set it
-  account [subscription | api]  show both accounts' usage and which one every Claude process the desk starts bills,
-                                or switch it between the Claude plan and the desk's Anthropic API key
+                                show or set the weekly plan-usage limit that holds back the desk's new runs
+  account [subscription | api]  show both accounts' usage and which one the desk's Claude processes bill to,
+                                or switch between the Claude plan and the desk's Anthropic API key
   account key [--clear]         save the API key, read from a prompt or standard input, or remove it
   account budget [<dollars> | on | off]
-                                show the monthly API budget that holds new runs on every project, or set it
+                                show or set the monthly API budget that holds back the desk's new runs
 USAGE
         exit 2
     }

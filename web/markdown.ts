@@ -20,8 +20,9 @@ export type Token = { type: string; text?: string; raw?: string; escaped?: boole
 type Renderer = { parser: { parse(tokens: Token[]): string }; listitem(item: Token): string }
 
 // A `#123` reference, which GitHub links when no word character, `&`, `/`, or another `#` comes before it, so an
-// entity such as `&#39;` and a path such as `a/#1` stay text.
-const REFERENCE = /(?<![\w&/#])(#\d+)\b/
+// entity such as `&#39;` and a path such as `a/#1` stay text. A section number such as `#5.2` stays text too, while
+// `#5.` at a sentence's end links.
+const REFERENCE = /(?<![\w&/#])(#\d+)\b(?!\.\d)/
 
 /** Text escaped for HTML, leaving entity references the Markdown wrote as they are, as marked escapes text. */
 function escapeText(text: string): string {
@@ -80,7 +81,7 @@ export function renderMarkdown(text: string, itemHref: ItemHref, pageImage?: Pag
  * `tokens` holds its top-level blocks, and `html` renders any run of its tokens through the sanitizer, so a body cut
  * into pieces renders each piece as the whole would, with its boxes' numbers.
  */
-export type Blocks = { tokens: Token[]; html(tokens: Token[]): string }
+type Blocks = { tokens: Token[]; html(tokens: Token[]): string }
 
 /** `text` read into blocks that render as `renderMarkdown` renders the whole. */
 export function markdownBlocks(text: string, itemHref: ItemHref, pageImage?: PageImage, options: RenderOptions = {})

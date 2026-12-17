@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import type { Board, Row, RowAction } from '../inbox/types'
 import { DESK } from '../inbox/hooks/run.ts'
 import { act, unblock, undraft } from './card-actions.ts'
+import { JOURNAL_HINT } from './log.ts'
 import { loop, rebuild } from './server.ts'
 import { host } from './state.ts'
 import type { Desk } from './state.ts'
@@ -117,7 +118,8 @@ test('Merge moves a PR to Merging at once with no kept move, and no read begun b
     const early = rebuild(desk)
     await settle()
     const acting = act(loop, desk, pr, 'merge')
-    assert.deepEqual(desk.board?.merging.map(row => [row.key, row.note]), [['merging-61', 'queued']])
+    assert.deepEqual(desk.board?.merging.map(row => [row.key, row.merge]),
+      [['merging-61', { rank: 1, state: 'waiting' }]])
     assert.deepEqual(desk.board?.needs, [])
     reading.open()
     reading = null
@@ -154,8 +156,8 @@ test('Merge moves a PR to Merging at once with no kept move, and no read begun b
 
 test('Unpick shows Start on a picked card at once, and puts the card back before the read after when lib/hold.py '
   + 'refuses', async () => {
-  const picked: Row = { key: 'queued-46', text: 'Pave the trail  (picked)', number: 46, title: 'Pave the trail',
-    note: 'picked', unpicked: 'waits for Start', actions: ['open', 'unpick', 'to-open'] }
+  const picked: Row = { key: 'queued-46', text: 'Pave the trail  (you pressed Start)', number: 46, title: 'Pave the trail',
+    note: 'you pressed Start', unpicked: 'waiting for you to press Start', actions: ['open', 'unpick', 'to-open'] }
   const board: Board = { at: '', runners: [], needs: [], merging: [], design: [], designTotal: 0, queued: [picked],
     next: [], blocked: [], backlog: [], ideas: [], merged: [], chores: [], error: null }
   const desk = { id: 'game', repo: 'me/game', owner: 'me', title: 'Game', main: TEST_HOME, chores: [], board, at: 0,
@@ -181,7 +183,7 @@ test('Unpick shows Start on a picked card at once, and puts the card back before
   try {
     const acting = act(loop, desk, picked, 'unpick')
     assert.deepEqual(desk.board?.queued.map(row => [row.key, row.note, row.pick, row.actions]),
-      [['queued-46', 'waits for Start', 46, ['open', 'start', 'to-open']]])
+      [['queued-46', 'waiting for you to press Start', 46, ['open', 'start', 'to-open']]])
     unpicking.open('')
     await acting
     assert.ok(asked.some(argv => argv[2]?.endsWith(' unpick "$1"') && argv[4] === '46'))
@@ -262,6 +264,51 @@ test('a move in Backlog runs list order beside the card it passes and moves the 
     moving.open('')
     await act(loop, desk, waiting, 'bottom')
     assert.deepEqual(asked, [['queue', 'order', '45', '--bottom']])
+  } finally {
+    host.run = real
+  }
+})
+
+test('Retry on a review asks for its failed agent run again, and a stopped card that names a draft closes and continues '
+  + 'its issue', async () => {
+  const review: Row = { key: 'pr-81', text: 'review  Oil the hinge  (agent run failed)', number: 81, issue: 80, pr: true,
+    title: 'Oil the hinge', state: 'review', note: 'agent run failed', rerun: -9, actions: ['open', 'merge', 'retry'] }
+  const stopped: Row = { key: 'stopped-82', text: 'stopped  Hang the door', number: 83, issue: 82, pr: true,
+    title: 'Hang the door', state: 'stopped', actions: ['open', 'restart', 'close'] }
+  const board: Board = { at: '', runners: [], needs: [review, stopped], merging: [], design: [], designTotal: 0,
+    queued: [], next: [], blocked: [], backlog: [], ideas: [], merged: [], chores: [], error: null }
+  const desk = { id: 'game', repo: 'me/game', owner: 'me', title: 'Game', main: TEST_HOME, chores: [], board, at: 0,
+    refreshing: false, starting: new Map(), labels: {}, models: {}, chorePrs: {}, modelsFor: '',
+    schedulePr: null, known: null, refreshes: 0, commands: 0 } as Desk
+  const asked: string[][] = []
+  const boards: (Board | null)[] = []
+  const real = host.run
+  host.run = async argv => {
+    if (argv[2] === `exec "${DESK}" board --json`) {
+      return null
+    }
+    asked.push(argv)
+    boards.push(desk.board)
+    return ''
+  }
+  const made = async (row: Row, action: RowAction, named: string) => {
+    desk.board = board
+    asked.length = 0
+    boards.length = 0
+    await act(loop, desk, row, action)
+    const at = asked.findIndex(argv => argv.some(arg => arg.includes(named)))
+    assert.ok(at >= 0, `${action} runs ${named}`)
+    return { argv: asked[at] ?? [], board: boards[at] }
+  }
+  try {
+    const retried = await made(review, 'retry', ' again ')
+    assert.equal(retried.argv.at(-1), '9')
+    assert.deepEqual(retried.board?.needs.map(row => row.key), ['stopped-82'])
+    assert.deepEqual(retried.board?.queued.map(row => [row.key, row.note]), [['rerun-pr-81', 'going back to its PR']])
+    const continued = await made(stopped, 'restart', ' request agent ')
+    assert.ok(continued.argv.includes('82') && !continued.argv.includes('83'), String(continued.argv))
+    const closed = await made(stopped, 'close', 'close')
+    assert.ok(closed.argv.includes('82') && !closed.argv.includes('83'), String(closed.argv))
   } finally {
     host.run = real
   }
@@ -388,7 +435,7 @@ test('Stop Command on a stalled agent\'s card asks the run working its issue, an
       assert.deepEqual(failures, [])
       answer = null
       await act(loop, desk, stalled, 'stop-command')
-      assert.deepEqual(failures, ['Couldn\'t stop #9\'s command: its run waits on none.'])
+      assert.deepEqual(failures, [`Couldn't stop #9's command: its run isn't waiting on a command. ${JOURNAL_HINT}`])
     } finally {
       host.run = real.run
       loop.fail = real.fail

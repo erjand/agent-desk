@@ -1,8 +1,9 @@
 // The History column: the PRs the shown projects merged over a span, with what their runs cost and how long they held
 // and queued for the GPU, which it reads from the server and searches, sorts, and pages through.
 import { html } from './vendor/preact-htm.js'
-import { Chip, Numbers } from './app-parts.js'
-import { deskOf, draw, listedCard, remember, select, shownDesks, ui, visit } from './app-state.js'
+import { Chip, Numbers, SideClose } from './app-parts.js'
+import { deskOf, draw, listedCard, remember, select, shownDesks, ui, visit, visitId } from './app-state.js'
+import { clockOf } from './app-usage.js'
 
 // The History column's spans, the one it starts on, and how many rows a page holds.
 const HISTORY_RANGES = [['24h', '24 h', 1], ['3d', '3 days', 3], ['7d', '7 days', 7], ['30d', '30 days', 30],
@@ -15,14 +16,14 @@ const HISTORY_MS = 60_000
 const HISTORY_COLUMNS = [['at', 'Time', true], ['desk', 'Project', false], ['number', 'Number', true],
   ['title', 'Item', false], ['cost', 'Cost', true]]
 // What the Cost heading and the totals' dollars say when the pointer rests on them.
-const COST_NOTE = 'What Claude Code reported the tokens of the runs behind each PR would cost at API list prices; a '
-  + 'subscription doesn\'t bill it, and a run cut off at its time limit or for sleep adds nothing.'
+const COST_NOTE = 'What these PRs\' runs would cost at API list prices, from the tokens Claude Code reported. A '
+  + 'subscription doesn\'t bill this. A run cut off at its time limit or by sleep doesn\'t add anything.'
 // What the totals' GPU minutes say when the pointer rests on them.
-const GPU_NOTE = 'How long the agent-desk gpu calls of the runs behind these PRs held a GPU slot, and how long they '
-  + 'queued for one behind other runs. Each PR\'s Cost says its own when the pointer rests on it.'
+const GPU_NOTE = 'How long the agent-desk gpu calls in these PRs\' runs held a GPU slot, and how long they waited '
+  + 'for one behind other runs. Hover a PR\'s Cost to see its own.'
 
 /** What a row's Cost cell says when the pointer rests on it: its runs, and their GPU minutes when they used the GPU. */
-export function costTitle(row) {
+function costTitle(row) {
   return [`${row.runs} run${row.runs === 1 ? '' : 's'}`, row.gpu].filter(Boolean).join(' · ')
 }
 
@@ -103,10 +104,10 @@ function sortHistory(key, numeric) {
     : { key, dir: numeric ? 'desc' : 'asc' })
 }
 
-/** A row's time, as the hour and minute today, or the day, then the hour and minute, before today. */
+/** A row's time on the 24-hour clock, as `20:47` today, or the day and then the time, as `Dec 9 20:47`, before today. */
 function historyTime(at) {
   const date = new Date(at)
-  const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const time = clockOf(date)
   return new Date().toDateString() === date.toDateString() ? time
     : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`
 }
@@ -115,6 +116,22 @@ function historyTime(at) {
 function historyText(row) {
   return [row.title, row.number, `#${row.number}`, row.pr, `PR #${row.pr}`, row.desk, deskOf(row.desk)?.title]
     .filter(part => part !== undefined).join(' ').toLowerCase()
+}
+
+/**
+ * Moves focus from the list filter to History's search box, with its text selected, when `/` is typed into the empty
+ * filter while History shows, and says whether it did. Otherwise the `/` types into the filter.
+ */
+export function toHistorySearch(event) {
+  const box = event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && event.target.value === ''
+    && ui.side === 'history' && event.target.ownerDocument.querySelector('.history .search input')
+  if (!box) {
+    return false
+  }
+  event.preventDefault()
+  box.focus()
+  box.select()
+  return true
 }
 
 /** The History column's search box, which keeps to the rows of the span shown; Escape clears it. */
@@ -148,12 +165,22 @@ function HistorySearch() {
 }
 
 /**
+ * The id of the card pressing `row` shows: the board's card for its issue or its PR, or the card `visit` makes for a PR
+ * the board doesn't show.
+ */
+function rowCardId(row) {
+  return (listedCard(row.desk, row.number) ?? listedCard(row.desk, row.pr))?.id ?? visitId(row.desk, row.pr)
+}
+
+/**
  * The PRs the shown projects merged over a span, with what the runs behind each cost, and a line of totals. The search
  * keeps the rows whose title, numbers, or project hold every word, and the totals add up those. Headings sort. Each
  * row's Number column links its issue, when an agent's branch worked one, and its PR, as the list draws them, and
- * pressing elsewhere on the row opens its card when the board shows one, or else shows the PR in the detail view.
+ * pressing elsewhere on the row opens its card when the board shows one, or else shows the PR in the detail view, with
+ * the issue behind it when it has one. The row whose card the detail view shows, `showing` by its id, takes the
+ * selected look.
  */
-export function History() {
+export function History({ showing } = {}) {
   const h = ui.history
   const all = historyRows()
   const many = shownDesks().length > 1
@@ -181,9 +208,10 @@ export function History() {
     if (card) {
       select(card.id)
     } else {
-      void visit(row.desk, row.pr)
+      void visit(row.desk, row.pr, row.issueUrl ? row.number : undefined)
     }
   }
+  const selected = row => showing !== undefined && rowCardId(row) === showing
   const status = ui.history.read?.status
   return html`<aside class="history" aria-label="History">
     <${HistorySearch} />
@@ -193,6 +221,7 @@ export function History() {
         ${HISTORY_RANGES.map(([id, title]) => html`<option value=${id}>${title}</option>`)}
       </select>
       ${status === 'loading' ? html`<span class="muted">Reading…</span>` : null}
+      <${SideClose} side="history" />
     </div>
     ${h.range === 'custom' ? html`<div class="history-dates">
       <input type="date" aria-label="From" value=${h.from} max=${h.to || undefined}
@@ -202,7 +231,7 @@ export function History() {
         onChange=${event => setHistory('to', event.target.value)} />
     </div>` : null}
     ${all === null ? html`<p class="muted">${historySpan() === null ? 'Pick the first and last day.'
-      : status === 'error' ? 'Could not read the history.' : 'Reading the history…'}</p>` : html`
+      : status === 'error' ? 'Couldn\'t read the history.' : 'Reading the history…'}</p>` : html`
       <p class="history-totals muted">${words.length > 0 ? `${rows.length} of ${all.length}` : rows.length} merged,
         from ${runs} run${runs === 1 ? '' : 's'} ·${' '}<span title=${COST_NOTE}>$${cost.toFixed(0)} at API prices</span>${
         gpu ? html` ·${' '}<span title=${GPU_NOTE}>${gpu}</span>` : null}</p>
@@ -213,6 +242,7 @@ export function History() {
           <button type="button" onClick=${() => sortHistory(id, isNumber)}>${title}${key === id
             ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`)}</tr></thead>
         <tbody>${shown.map(row => html`<tr key=${`${row.kind}:${row.at}:${row.number ?? row.title}`}
+          class=${selected(row) ? 'selected' : undefined} aria-current=${selected(row) ? 'true' : undefined}
           onClick=${() => open(row)} title=${row.title}>
           ${columns.map(([id]) => {
             if (id === 'at') {

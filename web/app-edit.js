@@ -1,10 +1,12 @@
-// The Markdown box that the comment box and Edit share, and Edit itself: the header's title as a field, and an issue's
-// or a review's description as a Markdown box, each holding the source the store keeps and saved through /api/edit, a
-// comment you wrote as the same Markdown box, saved through /api/comment-edit, and the Labels section's picker, which
-// adds and removes each label through /api/edit as it is pressed.
+// The Markdown box that the comment box, the New Issue form, and Edit share, which uploads a pasted picture through
+// /api/upload, and Edit itself: the header's title as a field, and an issue's or a review's description as a Markdown
+// box, each holding the source the store keeps and saved through /api/edit, a comment you wrote as the same Markdown
+// box, saved through /api/comment-edit, and the Labels section's picker, which adds and removes each label through
+// /api/edit as it is pressed.
 import { html } from './vendor/preact-htm.js'
 import { clean, LabelPicker, labelOf, Markup, STATE_LABELS } from './app-parts.js'
-import { deskOf, draw, post, toast, ui } from './app-state.js'
+import { deskOf, draw, LABELS, post, toast, ui } from './app-state.js'
+import { clockOf } from './app-usage.js'
 
 /** Shows a Markdown box's text, the draft `id` keys, as the server renders it, or goes back to writing. */
 async function togglePreview(desk, id) {
@@ -22,10 +24,106 @@ async function togglePreview(desk, id) {
   draw()
 }
 
+// The largest picture a paste uploads, as MAX_PICTURE in upload.ts sets it.
+const MAX_PICTURE = 20 * 1_048_576
+
+/**
+ * The text that stands in a box for a picture while it uploads: `![Uploading image…]()`, numbered from 2 when `text`
+ * already holds that one, so each upload finds its own.
+ */
+export function uploadingMark(text) {
+  for (let n = 1; ; n += 1) {
+    const mark = `![Uploading image${n === 1 ? '' : ` ${n}`}…]()`
+    if (!text.includes(mark)) {
+      return mark
+    }
+  }
+}
+
+/** A file's bytes in base64, in slices small enough to pass to String.fromCharCode. */
+async function base64Of(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let binary = ''
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000))
+  }
+  return btoa(binary)
+}
+
+/**
+ * Puts `to` in place of the first `from` in the draft `id` keys, and in the text box `box` when it still shows that
+ * draft, keeping its cursor on the same text. Does nothing once the box has closed or the text lost `from`.
+ */
+function replaceDraft(id, box, from, to) {
+  const draft = ui.drafts.get(id)
+  const at = draft?.indexOf(from) ?? -1
+  if (at < 0) {
+    return
+  }
+  const next = draft.slice(0, at) + to + draft.slice(at + from.length)
+  ui.drafts.set(id, next)
+  if (box.isConnected && box.value === draft) {
+    const moved = place => place >= at + from.length ? place + to.length - from.length : Math.min(place, at + to.length)
+    const [start, end] = [moved(box.selectionStart), moved(box.selectionEnd)]
+    box.value = next
+    box.setSelectionRange(start, end)
+  }
+  draw()
+}
+
+/**
+ * Uploads one pasted picture into the desk's assets and swaps its mark in the draft for the Markdown that shows it. A
+ * failed upload takes the mark out, with the line break that joined it to the paste's other marks when `joined`, and
+ * the toast names the problem.
+ */
+async function uploadPasted(desk, id, box, file, mark, joined) {
+  let sent = null
+  if (file.size > MAX_PICTURE) {
+    toast(`${projectOf(desk)}: a picture can be up to ${MAX_PICTURE / 1_048_576} MB.`, 'error')
+  } else {
+    sent = await post('/api/upload', { desk, data: await base64Of(file) }, projectOf(desk))
+  }
+  if (sent?.hash) {
+    replaceDraft(id, box, mark, `![image](/api/asset/${sent.hash})`)
+    return
+  }
+  const draft = ui.drafts.get(id) ?? ''
+  const cut = (joined ? [`${mark}\n`, `\n${mark}`] : []).find(one => draft.includes(one)) ?? mark
+  replaceDraft(id, box, cut, '')
+}
+
+/**
+ * Handles a paste into the Markdown box that keeps draft `id`. A paste carrying pictures, such as a screenshot, puts
+ * an uploading mark at the cursor for each, one line each in order, and uploads them; any other paste goes ahead as
+ * the browser does it.
+ */
+export async function pastePictures(desk, id, event) {
+  const files = [...(event.clipboardData?.files ?? [])].filter(file => file.type.startsWith('image/'))
+  if (!files.length) {
+    return
+  }
+  event.preventDefault()
+  const box = event.target
+  const text = box.value
+  const marks = []
+  for (const _ of files) {
+    marks.push(uploadingMark([text, ...marks].join('\n')))
+  }
+  const inserted = marks.join('\n')
+  const start = box.selectionStart ?? text.length
+  const next = text.slice(0, start) + inserted + text.slice(box.selectionEnd ?? start)
+  ui.drafts.set(id, next)
+  box.value = next
+  box.setSelectionRange(start + inserted.length, start + inserted.length)
+  draw()
+  await Promise.all(files.map((file, at) => uploadPasted(desk, id, box, file, marks[at], files.length > 1)))
+}
+
 /**
  * A Markdown box as GitHub's comment box draws it: Write and Preview tabs over the draft `id` keys, or its preview,
  * with `children`, such as its buttons, under it. The text stays put while the page redraws. `onInput` runs after the
- * draft takes each change, and `textRef` gets the text box.
+ * draft takes each change, and `textRef` gets the text box. A picture pasted into the box uploads, and Markdown that
+ * shows it takes its place.
  */
 export function MarkdownBox({ desk, id, placeholder, label, disabled, onInput, onKeyDown, textRef, children }) {
   const previewing = ui.previewing.has(id)
@@ -41,6 +139,7 @@ export function MarkdownBox({ desk, id, placeholder, label, disabled, onInput, o
         : html`<p class="muted">Rendering…</p>`}</div>`
         : html`<textarea placeholder=${placeholder} value=${ui.drafts.get(id) ?? ''} disabled=${disabled}
           aria-label=${label} ref=${textRef} onKeyDown=${onKeyDown}
+          onPaste=${event => void pastePictures(desk, id, event)}
           onInput=${event => {
             ui.drafts.set(id, event.target.value)
             onInput?.(event)
@@ -125,7 +224,7 @@ async function startEdit(desk, number, field) {
     ui.drafts.set(key, stored)
   } catch {
     ui.edits.delete(key)
-    toast(`${projectOf(desk)}: could not read #${number}'s ${fieldName(field)}.`)
+    toast(`${projectOf(desk)}: couldn't read #${number}'s ${fieldName(field)}.`, 'error')
   }
   draw()
 }
@@ -172,7 +271,8 @@ async function saveEdit(desk, number, field, reload) {
   cancelEdit(key)
   const title = text.replace(/\s+/g, ' ').trim()
   reload(field === 'title' ? data => ({ ...data, title }) : undefined)
-  toast(comment !== null ? `Saved your comment on #${number}.` : `Saved #${number}'s ${fieldName(field)}.`)
+  toast(comment !== null ? `Saved your comment on #${number}.` : `Saved #${number}'s ${fieldName(field)}.`,
+    'success')
 }
 
 /**
@@ -191,10 +291,14 @@ function focusOnce(edit) {
   }
 }
 
-/** The muted mark after an edited comment's time, which shows the edit's local time on hover. */
+/** The muted mark after an edited comment's time, which shows the edit's local date and 24-hour time on hover. */
 export function EditedMark({ at }) {
-  return at ? html`<span class="muted"> · </span><span class="muted edited-mark" title=${`Edited ${new Date(at)
-    .toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`}>edited</span>` : null
+  if (!at) {
+    return null
+  }
+  const date = new Date(at)
+  return html`<span class="muted"> · </span><span class="muted edited-mark" title=${`Edited ${date
+    .toLocaleDateString([], { dateStyle: 'medium' })}, ${clockOf(date)}`}>edited</span>`
 }
 
 /**
@@ -348,15 +452,21 @@ export function LabelsButton({ desk, number }) {
     onClick=${() => toggleLabels(desk, number)}>${open ? 'Done' : 'Edit'}</button>`
 }
 
+// The state labels the picker leaves out on an issue in Needs Design, and what that one label's button says on hover.
+const LEFT_IN_DESIGN = new Set([...STATE_LABELS].filter(name => name !== 'needs-design'))
+const STATE_TITLES = { 'needs-design': `Takes needs-design off, as ${LABELS.designed} does` }
+
 /**
  * The Labels section's picker on item `number`, with the labels it carries, `picked`, pressed. Pressing a label adds
  * or takes it off at once, and the box adds a label the project lacks. It never offers STATE_LABELS, which the store
- * keeps as the issue's state. Esc closes it.
+ * keeps as the issue's state, except needs-design on an issue in that state: pressing it there moves the issue to
+ * Open, as Designed does. Esc closes it.
  */
 export function LabelsEdit({ desk, number, picked, reload }) {
   const key = editKey(desk, number, 'labels')
-  return html`<${LabelPicker} desk=${desk} picked=${picked} left=${STATE_LABELS} typed=${ui.drafts.get(key) ?? ''}
-    disabled=${ui.edits.get(key)?.status === 'saving'}
+  const left = picked.includes('needs-design') ? LEFT_IN_DESIGN : STATE_LABELS
+  return html`<${LabelPicker} desk=${desk} picked=${picked} left=${left} titles=${STATE_TITLES}
+    typed=${ui.drafts.get(key) ?? ''} disabled=${ui.edits.get(key)?.status === 'saving'}
     onToggle=${name => void writeLabels(desk, number, picked.includes(name) ? { removeLabels: [name] }
       : { addLabels: [name] }, reload)}
     onType=${text => ui.drafts.set(key, text)} onAdd=${() => void addTyped(desk, number, reload)}

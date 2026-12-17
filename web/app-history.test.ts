@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
-import { ui } from './app-state.js'
-import { History } from './app-history.js'
+import { firstTab, ui } from './app-state.js'
+import { History, toHistorySearch } from './app-history.js'
 
 // The paths the page read, and the rows the stubbed server answers each read with.
 const asked: string[] = []
@@ -11,6 +11,9 @@ let answer: { ok: boolean; rows: unknown[] } = { ok: true, rows: [] }
 Object.assign(globalThis, {
   fetch: async (path: string) => {
     asked.push(path)
+    if (path.startsWith('/api/hovercard')) {
+      return { ok: true, status: 200, json: async () => ({ kind: 'pr', title: 'The merged PR', labels: [] }) }
+    }
     const { ok, rows } = answer
     return { ok, status: ok ? 200 : 500, json: async () => ({ rows }) }
   },
@@ -18,6 +21,8 @@ Object.assign(globalThis, {
 
 afterEach(() => {
   ui.server = null
+  ui.visiting = null
+  ui.selected = null
   ui.tab = 'all'
   ui.history = { query: '', range: '24h', from: '', to: '', sort: { key: 'at', dir: 'desc' }, page: 0, read: null }
   asked.length = 0
@@ -104,6 +109,18 @@ test('the column reads the shown projects\' merges over the span and lists them 
     History()
     assert.equal(asked.length, 1)
   })
+
+test('each row\'s time reads on the 24-hour clock, with the day before it for a row from before today', async () => {
+  const today = new Date()
+  today.setHours(8, 5, 0, 0)
+  const earlier = new Date(2025, 11, 9, 20, 47)
+  const column = await drawn([row(1, 'Plant the seeds', today.toISOString()),
+    row(2, 'Water the garden', earlier.toISOString())])
+  const day = earlier.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  const times = elementsOf(column).filter(one => one.type === 'td' && one.props.class === 'time')
+    .map(one => squash(textOf(one.props.children as Drawn)))
+  assert.deepEqual(times, ['08:05', `${day} 20:47`])
+})
 
 test('the Project column shows only while more than one project shows', async () => {
   const one = await drawn([row(1, 'Plant the seeds', '2026-11-16T08:00:00Z')])
@@ -216,5 +233,93 @@ test('a read the server refuses says so', async () => {
   answer = { ok: false, rows: [] }
   History()
   await new Promise(resolve => setImmediate(resolve))
-  assert.ok(squash(textOf(History())).includes('Could not read the history.'))
+  assert.ok(squash(textOf(History())).includes('Couldn\'t read the history.'))
+})
+
+test('the row whose card the detail view shows looks selected, whether the board lists it or not', async () => {
+  const game = { ...desk('game', 'Game'), cards: [{ id: 'game:issue-2', desk: 'game', number: 2, pr: 102,
+    stage: 'merging', title: 'Water the garden' }] }
+  await drawn([row(1, 'Plant the seeds', '2026-11-16T08:00:00Z'), row(2, 'Water the garden', '2026-11-16T09:00:00Z')],
+    [game])
+  // The selected rows' titles, and each row's aria-current, top to bottom.
+  const marked = (shown?: string) => {
+    const rows = elementsOf(History({ showing: shown })).filter(one => one.type === 'tr' && one.props.onClick)
+    return { selected: rows.filter(one => one.props.class === 'selected').map(one => one.props.title),
+      current: rows.map(one => one.props['aria-current']) }
+  }
+  assert.deepEqual(marked('game:issue-2'), { selected: ['Water the garden'], current: ['true', undefined] })
+  // A merged PR the board doesn't list shows in a card `visit` makes.
+  assert.deepEqual(marked('game:visit-101'), { selected: ['Plant the seeds'], current: [undefined, 'true'] })
+  assert.deepEqual(marked('game:issue-9'), { selected: [], current: [undefined, undefined] })
+  assert.deepEqual(marked(undefined), { selected: [], current: [undefined, undefined] })
+})
+
+test('pressing a row the board doesn\'t list shows its PR with the issue behind it, at the Review tab', async () => {
+  // Row 1's PR came from issue 1; row 2's PR, #102, has no issue, as a chore's.
+  const column = await drawn([row(1, 'Plant the seeds', '2026-11-16T08:00:00Z', { issueUrl: '#game:1' }),
+    row(102, 'Sweep the logs', '2026-11-16T09:00:00Z', { pr: 102 })])
+  const rows = elementsOf(column).filter(one => one.type === 'tr' && one.props.onClick)
+  const pressRow = async (title: string) => {
+    ;(rows.find(one => one.props.title === title)?.props.onClick as () => void)()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const card = () => {
+    const { id, number, pr } = ui.visiting as unknown as { id: string; number: number; pr: number }
+    return { id, number, pr, selected: ui.selected, tab: firstTab(ui.visiting as object, true) }
+  }
+  await pressRow('Plant the seeds')
+  assert.deepEqual(card(), { id: 'game:visit-101', number: 1, pr: 101, selected: 'game:visit-101', tab: 'review' })
+  await pressRow('Sweep the logs')
+  assert.deepEqual(card(), { id: 'game:visit-102', number: 102, pr: 102, selected: 'game:visit-102', tab: 'review' })
+  // Each row keeps its selected look while its card shows.
+  const selected = (showing: string) => elementsOf(History({ showing })).find(one => one.type === 'tr'
+    && one.props.class === 'selected')?.props.title
+  assert.equal(selected('game:visit-101'), 'Plant the seeds')
+  assert.equal(selected('game:visit-102'), 'Sweep the logs')
+})
+
+test('the X after the span hides the column', async () => {
+  ui.side = 'history'
+  const column = await drawn([])
+  const head = elementsOf(column).find(one => one.props.class === 'history-head') as Element
+  assert.deepEqual(elementsOf(head).map(one => one.type).filter(type => ['h2', 'select', 'button'].includes(type)),
+    ['h2', 'select', 'button'])
+  const close = elementsOf(head).find(one => one.type === 'button') as Element
+  assert.equal(close.props.title, 'Close (h)')
+  ;(close.props.onClick as () => void)()
+  assert.equal(ui.side, null)
+})
+
+test('a / typed into the empty list filter moves to History\'s search box only while History shows', () => {
+  // A stand-in for History's box, which counts what the move does to it.
+  const box = { focused: 0, selected: 0, focus() { this.focused++ }, select() { this.selected++ } }
+  const asks: string[] = []
+  const press = (value: string, more: Record<string, unknown> = {}) => {
+    let prevented = false
+    const moved = toHistorySearch({ key: '/', ...more, preventDefault: () => { prevented = true },
+      target: { value, ownerDocument: { querySelector: (selector: string) => {
+        asks.push(selector)
+        return box
+      } } } })
+    return [moved, prevented]
+  }
+  try {
+    ui.side = 'history'
+    assert.deepEqual(press(''), [true, true])
+    assert.deepEqual([box.focused, box.selected], [1, 1])
+    assert.deepEqual(asks, ['.history .search input'])
+    // A filter that holds text, a key with Ctrl or Alt, or another key, types into the filter as before.
+    assert.deepEqual(press('fix'), [false, false])
+    assert.deepEqual(press('', { ctrlKey: true }), [false, false])
+    assert.deepEqual(press('', { altKey: true }), [false, false])
+    assert.equal(toHistorySearch({ key: 'a', target: { value: '' }, preventDefault: () => assert.fail() }), false)
+    // With another column, or none, beside the list, the / types into the filter.
+    for (const side of ['runners', 'chat', null]) {
+      ui.side = side
+      assert.deepEqual(press(''), [false, false])
+    }
+    assert.deepEqual([box.focused, box.selected], [1, 1])
+  } finally {
+    ui.side = null
+  }
 })

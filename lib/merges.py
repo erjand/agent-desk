@@ -5,8 +5,14 @@
     python3 merges.py add <main checkout> <n>...        queues reviews to merge, for the next tick, and refuses
                                                        inside an agent run
     python3 merges.py remove <main checkout> <n>...     takes reviews out of the queue
+    python3 merges.py move <main checkout> <n> --before|--after <m>
+                                                       moves review n right before or after review m in the queue,
+                                                       and refuses inside an agent run
     python3 merges.py tick <main checkout> [--json]     moves the queue on, has lib/pushes.py push what it merged,
                                                        then shows the queue
+    python3 merges.py sync <main checkout>              runs the config's sync.run in the main checkout again, in
+                                                       the foreground
+    python3 merges.py resume <main checkout>            ends the hold of a failed sync without running it again
     python3 merges.py cause <main checkout> <n>         prints `conflict` when the queue holds review n for checks
                                                        that fail since a fix resolved its conflicts with main, `main`
                                                        when they fail since the queue merged main in, and else nothing,
@@ -17,23 +23,17 @@ the main checkout. It merges, tests, and lands reviews with no GitHub call. A re
 tests its head merged with main as main stood when the check started, so two reviews that each pass alone can break
 main together.
 
-A tick first tries a batch: when the oldest queued reviews, up to BATCH of them, each passed their own checks and merge
-cleanly, it merges them in queue order onto a merge-queue/ branch cut from main, with `git merge-tree`, which writes no
+lib/merge_rules.py decides each step, and the tick carries it out. For a batch, the tick merges up to BATCH of the
+oldest queued reviews in queue order onto a merge-queue/ branch cut from main, with `git merge-tree`, which writes no
 worktree, queues a check of the branch's head, and waits. Once the check passes, it fast-forwards main to the branch,
-which merges the reviews exactly as tested, and goes on. A failed batch halves the next one, so a review that breaks
-main ends up tested alone; a batch whose main, or a member's branch, moved underneath it starts again. Otherwise the
-tick takes the oldest queued review alone. When the review's head lacks main's newest commit, the tick merges main into
-the branch, inside the branch's worktree when it has one, and with `git merge-tree` when it has none, and queues a check
-of the new head. A worktree that can't take the merge, as with uncommitted changes or an untracked file where main adds
-one, keeps its review waiting with a note that names the cause, and the tick goes on to the reviews behind it. Once a
-check of a head that holds main passes, the tick fast-forwards main to a merge commit of the review, whose files match
-the tested head, and goes on to the next. A review from an agent branch that conflicts with main, or whose checks passed
-until the tick merged main into it, or until a fix resolved its conflicts with main, and fail since, or whose re-check
-after main moved failed, holds the queue while lib/fixes.py has an agent resolve its conflicts or adapt it to main, for
-up to FIX_WAIT. A review whose checks fail, that no fix mends, or that can't take main leaves the queue, says why in a
-comment on the review, naming the first failing tests and the check as lib/failures.py reads them from its log, and
-Needs You shows why for a day, or until its branch moves. A project without a `test` command has no checks, so its
-reviews merge once they hold main, one at a time.
+which merges the reviews exactly as tested. A failed batch halves the next one, so a review that breaks main ends up
+tested alone. When a review taken alone lacks main's newest commit, the tick merges main into the branch, inside the
+branch's worktree when it has one, and with `git merge-tree` when it has none, and queues a check of the new head. A
+worktree that can't take the merge, as with uncommitted changes or an untracked file where main adds one, keeps its
+review waiting with a note that names the cause, and the tick goes on to the reviews behind it. Once a check of a head
+that holds main passes, the tick fast-forwards main to a merge commit of the review, whose files match the tested head.
+A review that leaves the queue says why in a comment on the review, naming the first failing tests and the check as
+lib/failures.py reads them from its log, and Needs You shows why for a day, or until its branch moves.
 
 Each fast-forward holds the main checkout's lock, .git/agent-desk-main.lock, which a release also takes. When a worktree
 has the base branch checked out, as the main checkout has main, the tick moves it with `git merge --ff-only`, and never
@@ -42,19 +42,23 @@ until the changes are committed or undone. Once main moves, the tick records eac
 Before it decides anything for a review, the tick checks whether the review's base already holds its head, as after a
 tick that moved main and died before saving the queue, or a store that couldn't record the merge, and records the review
 merged with the commit already there, so no review merges twice. After the tick lets go of the queue, lib/landing.py
-writes current bytecode for lib/ in agent-desk's own checkout, which no `python3 -B` script writes, and restarts the
-dispatcher and the web page's server there when the merge changed their code. It then runs the config's `sync.run` in
-the main checkout unless a program in `sync.skipWhile` runs there, and the tick has lib/pushes.py push main to origin.
+brings what runs from the main checkout up to date and starts the config's `sync.run`, and the tick has lib/pushes.py
+push main to origin. In a project with a sync, the tick ends after the first landing, and it takes the sync's lock
+before main moves. While the sync runs, and after one that failed, a tick lands nothing and starts no check, as
+lib/landing.py's sync_hold says.
 
-The queue lives in ~/.local/state/agent-desk/merges/<owner>__<repo>.json. A tick that finds another tick under way
-changes nothing and shows the queue as that one left it. Each review lands on its own base, main for most, and "main"
-above means that base: a review that targets another branch, as an issue labelled base:<branch> asks, compares with,
-takes in, and merges into that branch, and a batch holds only reviews that share the oldest one's base.
+The queue lives in ~/.local/state/agent-desk/merges/<owner>__<repo>.json, with the head of each review it asked a check
+of, when each review joined and when its turn to merge began, and the commit it last moved each base to. While it holds
+reviews, what it prints starts with lib/check_slots.py's lines: main's last move, what holds each check slot, and the
+checks that wait for one. A tick that finds another tick under way changes nothing and shows the queue as that one left
+it. Each review lands on its own base, main for most, and "main" above means that base: a review that targets another
+branch, as an issue labelled base:<branch> asks, compares with, takes in, and merges into that branch.
 """
 
 import fcntl
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -63,10 +67,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import check_slots  # noqa: E402
 import checks  # noqa: E402
 import failures  # noqa: E402
 import fixes  # noqa: E402
 import landing  # noqa: E402
+import merge_rules  # noqa: E402
 import pushes  # noqa: E402
 import store  # noqa: E402
 from config import read as read_config  # noqa: E402
@@ -74,22 +80,12 @@ from config import read as read_config  # noqa: E402
 STATE = store.STATE / "merges"
 # How long Needs You shows why a review left the queue.
 KEEP_DROPPED = 86400
-# How long a review that conflicts with main, or whose checks main broke, holds the queue for an auto-fix to mend it.
-FIX_WAIT = 3600
-# What decide gives fix_step to mend: a conflict with main, or checks that passed until main merged in.
-CONFLICTS = "conflicts with main"
-BROKE = "main broke its checks"
-# Why a review leaves for its head's failed checks, which a note naming the failing tests follows.
-FAILED = "checks failed"
 # Ends every note agent-desk writes on a review, as lib/common.sh's desk_mark does.
 DESK_MARK = "\n\n<sub>Posted by agent-desk</sub>"
 # The most reviews one batch tests together.
 BATCH = 4
 # Where batches are tested; nothing else writes there, and each batch's branch is deleted when it ends.
 BATCH_PREFIX = "merge-queue/"
-# The checks that wait or work, and those that passed, as the store's `checks` rows name them.
-PENDING = ("queued", "running")
-PASSED = "passed"
 
 
 class GitError(Exception):
@@ -103,7 +99,8 @@ def state_path(repo):
 def load(path, now):
     """
     The queue, oldest first, the reviews that left it in the last KEEP_DROPPED seconds, the batch under test if any,
-    and how many reviews the next batch may take.
+    how many reviews the next batch may take, and by base, the commit the queue last moved it to, when, and the
+    reviews that brought it.
     """
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -117,6 +114,8 @@ def load(path, now):
         loaded["limit"] = state["limit"]
     if isinstance(state.get("batch"), dict):
         loaded["batch"] = state["batch"]
+    if isinstance(state.get("moved"), dict):
+        loaded["moved"] = state["moved"]
     return loaded
 
 
@@ -205,15 +204,15 @@ def review_message(number, pr):
 def take_main(checkout, branch, head, base, base_sha):
     """
     Merges `base` at `base_sha` into `branch` at `head`, in the branch's worktree when it has one, and returns
-    (new head, None), or (None, why) when it couldn't: CONFLICTS, or why the branch's worktree can't take the merge,
-    such as uncommitted changes or an untracked file where main adds one.
+    (new head, None), or (None, why) when it couldn't: merge_rules.CONFLICTS, or why the branch's worktree can't take
+    the merge, such as uncommitted changes or an untracked file where main adds one.
     """
     message = f"Merge {base} into {branch}"
     folder = worktree_of(checkout, branch)
     if folder is None:
         made = merge_commit(checkout, head, base_sha, message)
         if made is None:
-            return None, CONFLICTS
+            return None, merge_rules.CONFLICTS
         git(checkout, "update-ref", "-m", f"agent-desk merge queue: {message}", f"refs/heads/{branch}", made, head)
         return made, None
     if git(folder, "status", "--porcelain", "--untracked-files=no").stdout.strip():
@@ -228,7 +227,7 @@ def take_main(checkout, branch, head, base, base_sha):
         conflicted = names(folder, "--diff-filter=U")
         git(folder, "merge", "--abort", check=False)
         if checks.merges_with(checkout, head, base_sha) == "CONFLICTING":
-            return None, CONFLICTS
+            return None, merge_rules.CONFLICTS
         if conflicted:
             said = f"{base} conflicts in {listing(conflicted)}"
         else:
@@ -292,12 +291,14 @@ def stop_of(checkout, folder, files):
 def checks_of(desk, repo, branch, head):
     """
     The checks of `head` on `branch`: a queued or running one when the head has one, as a first attempt's failure
-    queues a second, and else the store's newest attempt.
+    queues a second, and else the store's newest attempt. `timeouts` counts the checks of the head that ran out of time
+    last, as lib/failures.py counts them, when any did.
     """
-    pending = [row for row in desk.checks(PENDING, repo, branch) if row["head_sha"] == head]
-    if pending:
-        return [{"name": row["name"], "status": row["status"], "attempt": row["attempt"]} for row in pending[-1:]]
-    return desk.newest_checks(repo, branch, head)
+    pending = [row for row in desk.checks(merge_rules.PENDING, repo, branch) if row["head_sha"] == head]
+    found = [{"name": row["name"], "status": row["status"], "attempt": row["attempt"],
+              "recheck": bool(row["recheck"])} for row in pending[-1:]] or desk.newest_checks(repo, branch, head)
+    late = failures.timeouts(desk, repo, branch, head)
+    return [{**one, "timeouts": late} for one in found] if late else found
 
 
 def gather(desk, repo, checkout, number, mains):
@@ -328,176 +329,19 @@ def gather(desk, repo, checkout, number, mains):
     return pr, checks_of(desk, repo, branch, head), has_main, main_sha
 
 
+def state_of(desk, repo, number):
+    """The review's state in the store, as gather gives it: OPEN, CLOSED, MERGED, or GONE."""
+    try:
+        return desk.item(repo, number, "review")["state"]
+    except store.StoreError:
+        return "GONE"
+
+
 def sight(desk, repo, checkout, number, seen):
     """gather, once per review per step: `seen` holds this step's answers, and its "mains" entry each base's head."""
     if number not in seen:
         seen[number] = gather(desk, repo, checkout, number, seen.setdefault("mains", {}))
     return seen[number]
-
-
-# What the queue decides.
-
-def decide(pr, found, has_main, main_sha, item, testing=True):
-    """
-    The next step for the queue's oldest review, as (step, why): step is "drop", "wait", "check", "update", "fix",
-    "merge", or "landed", and why says what a dropped review or a waiting one waits on. "landed" records as merged a
-    review its base already holds, "fix" leaves to fix_step a review that conflicts with main (CONFLICTS), or whose
-    checks fail since the queue merged main into it after they passed, or failed their re-check after main moved
-    (BROKE), and "check" queues a check of a head that
-    has none. `found` are its head's checks, `has_main` says whether the head holds main's newest commit `main_sha`,
-    `testing` whether the project has a `test` command, and `item` is the review's place in the queue, which notes the
-    main merged into it last, whether its checks had passed then, or before a fix resolved its conflicts with main, and
-    the head a fix of what main broke started from.
-    """
-    if pr["state"] == "GONE":
-        return "drop", "it's no longer in the store"
-    if pr["state"] == "MERGED":
-        return "drop", None
-    if pr["state"] == "CLOSED":
-        return "drop", "closed"
-    if pr.get("landedAs"):
-        return "landed", None
-    if pr.get("isDraft"):
-        return "drop", "converted to draft"
-    if not pr.get("headRefOid"):
-        return "drop", f"its branch {pr['headRefName']} is gone"
-    if main_sha is None:
-        return "drop", f"the main checkout has no {pr['baseRefName']} branch"
-    if pr.get("mergeable") == "CONFLICTING":
-        return "fix", CONFLICTS
-    if pr.get("mergeable") != "MERGEABLE":
-        return "wait", "git couldn't try the merge"
-    # A fix of what main broke works this head, so main moving meanwhile doesn't merge in under it.
-    if item.get("passed") and item.get("brokenHead") == pr["headRefOid"]:
-        return "fix", BROKE
-    # The dispatcher's re-check after main moved found main broke the head's checks before the queue merged main in.
-    if any(one.get("recheck") and one["status"] in store.CHECK_FAILURES for one in found):
-        return "fix", BROKE
-    if not has_main:
-        if item.get("main") == main_sha:
-            return "drop", "main merge didn't land"
-        return "update", None
-    if any(one["status"] == "queued" for one in found):
-        return "wait", "checks starting"
-    if any(one["status"] == "running" for one in found):
-        return "wait", "checks running"
-    if not found:
-        return ("check", None) if testing else ("merge", None)
-    if any(one["status"] in store.CHECK_FAILURES for one in found):
-        if item.get("passed"):
-            # A fix moves the head, so failed checks on a head after the one it mended are the fix's.
-            if "brokenHead" in item:
-                return "drop", f"{BROKE}; auto-fix couldn't make them pass"
-            return "fix", BROKE
-        return "drop", FAILED
-    return "merge", None
-
-
-def fix_step(pr, number, starts, active, main_sha, item, now, chosen, cause=CONFLICTS, found=()):
-    """
-    The next step for a queued review that conflicts with main, or whose checks main broke, as decide gives it with
-    its `cause`: wait while lib/fixes.py will fix it or a fix works it, and drop it once a fix fails, after FIX_WAIT, or
-    when no fix will come. `starts` are the fixes ledger's, `active` the reviews a run works or waits to, `found` the
-    checks of a conflicting head, and `item` notes the head the queue first saw need a fix, and when. A fix that
-    resolves conflicts moves the head, which may conflict again later and waits afresh. Its head's checks that fail,
-    when the conflicting head's had passed, are main's doing as after the queue's own merge of main, and get a fix of
-    what main broke. That fix gets one wait, since decide drops the review once a later head fails.
-    """
-    broke = cause == BROKE
-    if not chosen["auto"] or not fixes.AGENT_BRANCH.match(pr["headRefName"]):
-        return "drop", FAILED if broke else cause
-    if broke:
-        item.setdefault("brokenHead", pr["headRefOid"])
-        since = int(item.setdefault("brokenAt", now))
-    else:
-        if item.get("conflictHead") != pr["headRefOid"]:
-            # The fix merges main as the queue's own merge would, so its head's checks fail by main's doing when this
-            # head's passed, and a fix of what main broke may follow once more.
-            for key in ("brokenHead", "brokenAt"):
-                item.pop(key, None)
-            item.update(conflictHead=pr["headRefOid"], conflictAt=now, conflicted=True,
-                        passed=bool(found) and all(one["status"] == PASSED for one in found))
-        since = int(item["conflictAt"])
-    tries = [start for start in starts if start[1] == number and start[2] == pr["headRefOid"]]
-    if number not in active and (any(start[3] == main_sha for start in tries) or len(tries) >= int(chosen["maxTries"])):
-        return "drop", f"{cause}; auto-fix couldn't {'make them pass' if broke else 'resolve them'}"
-    if now - since >= FIX_WAIT:
-        return "drop", f"{cause}; no auto-fix landed in {FIX_WAIT // 60} minutes"
-    return "wait", f"{cause}; auto-fix {'adapting it to main' if broke else 'resolving'}"
-
-
-def batchable(pr, found):
-    """Whether a queued review may join a batch: open, not yet in its base, mergeable, and its newest checks passed."""
-    return (pr["state"] == "OPEN" and not pr.get("isDraft") and not pr.get("landedAs")
-            and pr.get("mergeable") == "MERGEABLE" and bool(found)
-            and all(one["status"] == PASSED for one in found))
-
-
-def choose_batch(sights, head_step):
-    """
-    The queued reviews to test together, oldest first: the run of batchable reviews at the head of `sights`, the
-    (number, pr, checks) of the oldest queued reviews up to the batch limit, that share the oldest one's base. Empty
-    when fewer than two qualify, or when the oldest is ready to merge alone (`head_step` is decide's step for it).
-    """
-    if head_step == "merge":
-        return []
-    members = []
-    for number, pr, found in sights:
-        if not batchable(pr, found) or pr["baseRefName"] != sights[0][1]["baseRefName"]:
-            break
-        members.append((number, pr))
-    return members if len(members) > 1 else []
-
-
-def batch_step(batch, queue, main_sha, found, heads):
-    """
-    The next step for the batch under test, as (step, why): "land" once the check of the batch's head passed, "wait"
-    while it waits or runs, "fail" when it fails or was cancelled, and "abandon" when the queue's head, main, or a
-    member's branch moved since the batch began. `found` are the checks of the batch's head, and `heads` each member's
-    branch head now, in the batch's order.
-    """
-    if [item["pr"] for item in queue[:len(batch["prs"])]] != batch["prs"]:
-        return "abandon", "the queue changed"
-    if main_sha != batch["main"]:
-        return "abandon", "main moved"
-    tested = batch.get("heads") or []
-    if len(tested) != len(batch["prs"]) or list(heads) != tested:
-        moved = [f"#{n}" for n, was, now in zip(batch["prs"], tested, heads) if was != now] or ["a member"]
-        return "abandon", f"{', '.join(moved)} moved"
-    if not found:
-        return "fail", "check never ran"
-    if any(one["status"] == "queued" for one in found):
-        return "wait", "checks starting"
-    if any(one["status"] == "running" for one in found):
-        return "wait", "checks running"
-    if any(one["status"] != PASSED for one in found):
-        return "fail", "checks failed"
-    return "land", None
-
-
-def what_failed(desk, repo, head):
-    """
-    What failed on `head`, for the note of a review that leaves for failed checks: the first failing tests, as
-    lib/failures.py reads them from the newest failed check's log, after a colon, and the check's number, such as
-    `: gameplay::reload a_session… and 1 more (check 2025)`; empty when no check of the head failed.
-    """
-    failed = [row for row in desk.head_checks(repo, head) if row["status"] in store.CHECK_FAILURES] if head else []
-    if not failed:
-        return ""
-    newest = max(failed, key=lambda row: row["id"])
-    said = failures.check_summary(newest)
-    return f": {said} (check {newest['id']})" if said else f" (check {newest['id']})"
-
-
-def cause(state, number):
-    """
-    What broke the checks of review `number` that the queue holds for a fix of them: "conflict" when they fail since a
-    fix resolved its conflicts with main, "main" when since the queue merged main in, and None when it holds none.
-    """
-    item = next((item for item in state["queue"] if item["pr"] == number), None)
-    if not item or not item.get("brokenHead"):
-        return None
-    return "conflict" if item.get("conflicted") else "main"
 
 
 # How the queue moves on.
@@ -512,6 +356,19 @@ class Tick:
         self.testing = bool(checks.test_command(config)) if testing is None else testing
         # Each landing, as (base, old head, new head).
         self.landed = []
+        # Whether a landing runs a sync in the main checkout, and the sync's lock once the tick took it.
+        self.syncs = bool(landing.sync_commands(config))
+        self.claim = None
+
+    def hold_sync(self):
+        """Takes the sync's lock before main moves in a project with a sync, so no check starts until the sync ends."""
+        if self.syncs and self.claim is None:
+            self.claim = landing.claim_sync(self.checkout)
+
+    def release_sync(self):
+        if self.claim is not None:
+            self.claim.close()
+            self.claim = None
 
     def record(self, number, sha):
         """
@@ -555,7 +412,7 @@ def tick(at, state):
     """
     Moves the queue on until it waits: tests the oldest reviews as a batch when it can, and otherwise drops, merges,
     or merges main into its oldest review. A review whose worktree can't take main waits there, and the queue goes on
-    to the reviews behind it.
+    to the reviews behind it. In a project with a sync, it ends after a landing, so the next step waits for the sync.
     """
     queue = state["queue"]
     # A stop lasts until a tick finds the queue can move: each tick that lands on the same changes marks it again.
@@ -564,6 +421,8 @@ def tick(at, state):
     # The reviews that wait on their own worktree this tick, which the queue goes past.
     aside = set()
     while any(item["pr"] not in aside for item in queue):
+        if at.syncs and at.landed:
+            return
         if "batch" in state:
             if batch_tick(at, state):
                 continue
@@ -571,10 +430,92 @@ def tick(at, state):
         # A step that merges moves main, so each step looks afresh. A batch takes the queue's oldest reviews, so none
         # starts past a review set aside.
         seen = {}
+        run_ahead(at, state, seen, aside)
         if (not aside and start_batch(at, state, seen)) or not step_one(at, state, seen, aside):
             return
     if "batch" in state:
         end_batch(at, state)
+
+
+def fix_wait(at, item, seen):
+    """
+    What queued review `item` waits on while a run works the fix of its conflicts or of what main broke, or waits to;
+    None when it needs no fix, none is asked for yet, or the review is about to leave the queue.
+    """
+    number = item["pr"]
+    pr, found, has_main, main_sha = sight(at.desk, at.repo, at.checkout, number, seen)
+    step, why = merge_rules.decide(pr, found, has_main, main_sha, item, at.testing)
+    if step != "fix":
+        return None
+    active = fixes.active_reviews(at.desk, at.repo)
+    if number not in active:
+        return None
+    step, why = merge_rules.fix_step(pr, number, fixes.read_ledger(fixes.ledger_path(at.repo), at.now), active,
+                                     main_sha, item, at.now, at.chosen, why, found)
+    return why if step == "wait" else None
+
+
+def run_ahead(at, state, seen, aside):
+    """
+    Moves the queued reviews whose own checks run ahead of the review next to merge, so the queue works on what runs
+    instead of waiting behind it. It does so when the next review needs a check and none of the project's check slots
+    is free, or while a run fixes the next review. lib/fixes.py asks for a fix of the first review only, so one whose
+    fix nobody asked for yet stays first. So does a review the person put first.
+
+    A review that went ahead has `ahead`: the number of the review under a fix that it passed, or else True. Once its
+    check ends, it goes back behind the review under a fix, so main stays where the fix merged it. Otherwise it goes
+    right behind the next review when the check failed, and goes on as the first when it passed.
+    """
+    queue = [item for item in state["queue"] if item["pr"] not in aside]
+    first = queue[0]
+    _, found, _, _ = sight(at.desk, at.repo, at.checkout, first["pr"], seen)
+    if first.get("ahead"):
+        fixed = next((item for item in queue[1:] if first["ahead"] is not True and item["pr"] == first["ahead"]), None)
+        if merge_rules.waiting(found):
+            if fixed:
+                fixed["note"] = fix_wait(at, fixed, seen) or "waiting"
+            return
+        del first["ahead"]
+        failed = any(one["status"] in store.CHECK_FAILURES for one in found)
+        behind = fixed or (queue[1] if failed and len(queue) > 1 else None)
+        if behind:
+            state["queue"].remove(first)
+            state["queue"].insert(state["queue"].index(behind) + 1, first)
+            for key in ("began", "note"):
+                first.pop(key, None)
+            at.say(f"#{first['pr']}: its checks {'failed' if failed else 'ended'}, so #{behind['pr']} goes first.")
+        return run_ahead(at, state, seen, aside)
+    running = at.desk.checks(("running",), at.repo)
+    if not at.testing or not running or first.get("placed"):
+        return
+    fixing = fix_wait(at, first, seen)
+    if not fixing:
+        if len(running) < check_slots.slot_count(at.checkout, at.repo):
+            return
+        pr, found, has_main, main_sha = sight(at.desk, at.repo, at.checkout, first["pr"], seen)
+        step, _ = merge_rules.decide(pr, found, has_main, main_sha, first, at.testing)
+        if step not in ("update", "check") and not (
+                step == "wait" and any(one["status"] == "queued" for one in found)):
+            return
+    numbers = {row["number"] for row in running}
+    if first["pr"] in numbers:
+        return
+    for item in queue[1:]:
+        if item["pr"] not in numbers:
+            continue
+        pr, found, _, main_sha = sight(at.desk, at.repo, at.checkout, item["pr"], seen)
+        if not any(one["status"] == "running" for one in found) or merge_rules.decide(
+                pr, found, False, main_sha, {"ahead": True}, at.testing)[0] != "wait":
+            continue
+        state["queue"].remove(item)
+        state["queue"].insert(state["queue"].index(first), item)
+        item["ahead"] = first["pr"] if fixing else True
+        for key in ("began", "note"):
+            first.pop(key, None)
+        if fixing:
+            first["note"] = fixing
+        why = "waits for its fix" if fixing else "needs a check slot"
+        at.say(f"#{item['pr']}: goes ahead of #{first['pr']}, which {why}, since its checks run already.")
 
 
 def start_batch(at, state, seen):
@@ -592,16 +533,16 @@ def start_batch(at, state, seen):
         if pr["state"] != "OPEN" or main_sha is None:
             break
         if head is None:
-            head = (decide(pr, found, has_main, main_sha, item, at.testing)[0], main_sha, pr["baseRefName"])
+            head = (merge_rules.decide(pr, found, has_main, main_sha, item, at.testing)[0], main_sha, pr["baseRefName"])
         elif pr["baseRefName"] != head[2]:
             # A batch lands on one base, so a review for another ends it.
             break
         sights.append((item["pr"], pr, found))
-        if not batchable(pr, found) or head[0] == "merge":
+        if not merge_rules.batchable(pr, found) or head[0] == "merge":
             break
     if head is None:
         return False
-    members = choose_batch(sights, head[0])
+    members = merge_rules.choose_batch(sights, head[0])
     if not members:
         return False
     _, main_sha, base = head
@@ -622,9 +563,16 @@ def start_batch(at, state, seen):
     check = at.desk.check_queue(at.repo, branch, sha)
     state["batch"] = {"prs": prs, "merges": merges, "heads": heads, "branches": branches, "branch": branch, "sha": sha,
                       "main": main_sha, "base": base, "at": at.now, "check": check}
+    for item in queue[:len(prs)]:
+        item.setdefault("began", at.now)
     note_batch(state, "checks starting")
     at.say(f"{', '.join(f'#{n}' for n in prs)}: testing together on {branch}.")
     return True
+
+
+def note_move(state, base, sha, now, prs):
+    """Notes that the queue moved `base` to `sha` with the reviews `prs`, which the base's last move names."""
+    state.setdefault("moved", {})[base] = {"sha": sha, "at": now, "prs": list(prs)}
 
 
 def note_batch(state, why):
@@ -637,7 +585,7 @@ def note_batch(state, why):
 def end_batch(at, state):
     """Deletes the batch's branch and ends a check of it that still waits or runs."""
     batch = state.pop("batch")
-    if any(row["head_sha"] == batch["sha"] for row in at.desk.checks(PENDING, at.repo, batch["branch"])):
+    if any(row["head_sha"] == batch["sha"] for row in at.desk.checks(merge_rules.PENDING, at.repo, batch["branch"])):
         for row in at.desk.branch_moved(at.repo, batch["branch"], None, batch["sha"]):
             try:
                 subprocess.run(["systemctl", "--user", "stop", "--no-block", checks.unit_name(at.repo, row["id"])],
@@ -652,15 +600,18 @@ def batch_tick(at, state):
     batch = state["batch"]
     main_sha = rev(at.checkout, f"refs/heads/{batch['base']}")
     heads = [rev(at.checkout, f"refs/heads/{branch}") for branch in batch.get("branches", [])]
-    step, why = batch_step(batch, state["queue"], main_sha, checks_of(at.desk, at.repo, batch["branch"], batch["sha"]),
-                           heads)
+    found = checks_of(at.desk, at.repo, batch["branch"], batch["sha"])
+    states = [state_of(at.desk, at.repo, number) for number in batch["prs"]]
+    step, why = merge_rules.batch_step(batch, state["queue"], main_sha, found, heads, states)
     if step == "wait":
         note_batch(state, why)
         return False
     if step == "land":
+        at.hold_sync()
         problem = land(at.checkout, batch["base"], batch["main"], batch["sha"])
         if problem is None:
             at.landed.append((batch["base"], batch["main"], batch["sha"]))
+            note_move(state, batch["base"], batch["sha"], at.now, batch["prs"])
             members = state["queue"][:len(batch["prs"])]
             unrecorded = []
             for item, sha in zip(members, batch["merges"]):
@@ -687,6 +638,7 @@ def batch_tick(at, state):
         at.say(f"{listed}: the batch starts again, since {why}.")
     for item in state["queue"]:
         item.pop("note", None)
+        item.pop("began", None)
     end_batch(at, state)
     return True
 
@@ -699,14 +651,17 @@ def step_one(at, state, seen, aside):
     queue = state["queue"]
     item = next(item for item in queue if item["pr"] not in aside)
     item.pop("aside", None)
+    item.setdefault("began", at.now)
     number = item["pr"]
     pr, found, has_main, main_sha = sight(at.desk, at.repo, at.checkout, number, seen)
-    step, why = decide(pr, found, has_main, main_sha, item, at.testing)
+    step, why = merge_rules.decide(pr, found, has_main, main_sha, item, at.testing)
     if step == "landed":
         # A tick that moved the base and died before it saved the queue, or a store that couldn't record the merge.
         made = pr["landedAs"]
         if made != pr["headRefOid"]:
+            at.hold_sync()
             at.landed.append((pr["baseRefName"], rev(at.checkout, f"{made}^1"), made))
+        note_move(state, pr["baseRefName"], made, at.now, [number])
         why = at.record(number, made)
         if why:
             item["note"] = why
@@ -716,38 +671,42 @@ def step_one(at, state, seen, aside):
         return True
     if step == "check":
         at.desk.check_queue(at.repo, pr["headRefName"], pr["headRefOid"])
-        item["note"] = "checks starting"
+        item.update(note=why or "checks starting", checkHead=pr["headRefOid"])
         return False
     if step == "update":
         new, why = take_main(at.checkout, pr["headRefName"], pr["headRefOid"], pr["baseRefName"], main_sha)
         if new is not None:
-            # Checks that passed before main merged in and fail after it are main's doing, which a fix can mend.
-            passed = bool(found) and all(one["status"] == PASSED for one in found)
             for key in ("brokenHead", "brokenAt", "conflicted"):
                 item.pop(key, None)
-            item.update(main=main_sha, updatedAt=at.now, passed=passed,
+            # Checks that passed before main merged in and fail after it are main's doing, which a fix can mend.
+            item.update(main=main_sha, updatedAt=at.now, passed=merge_rules.had_passed(found),
                         note="merged main; checks starting" if at.testing else "merged main")
             if at.testing:
                 at.desk.check_queue(at.repo, pr["headRefName"], new)
+                item["checkHead"] = new
             at.say(f"#{number}: merged {pr['baseRefName']} into {pr['headRefName']}.")
             # Without checks to wait for, the merged head lands on the next step.
             return not at.testing
-        if why != CONFLICTS:
+        if why != merge_rules.CONFLICTS:
             item.update(note=why, aside=True)
+            item.pop("began", None)
             aside.add(number)
             at.say(f"#{number}: waits, and the queue goes on: {why}.")
             return True
         step = "fix"
     if step == "fix":
-        step, why = fix_step(pr, number, fixes.read_ledger(fixes.ledger_path(at.repo), at.now),
-                             fixes.active_reviews(at.desk, at.repo), main_sha, item, at.now, at.chosen, why, found)
+        step, why = merge_rules.fix_step(pr, number, fixes.read_ledger(fixes.ledger_path(at.repo), at.now),
+                                         fixes.active_reviews(at.desk, at.repo), main_sha, item, at.now, at.chosen,
+                                         why, found)
     if step == "merge":
         made = merge_commit(at.checkout, main_sha, pr["headRefOid"], review_message(number, pr))
         if made is None:
             raise GitError(f"#{number} holds {pr['baseRefName']} yet git couldn't merge it")
+        at.hold_sync()
         problem = land(at.checkout, pr["baseRefName"], main_sha, made)
         if problem is None:
             at.landed.append((pr["baseRefName"], main_sha, made))
+            note_move(state, pr["baseRefName"], made, at.now, [number])
             # A merge, as a passed batch does, ends a failed batch's search, so the next tick batches again.
             state.pop("limit", None)
             why = at.record(number, made)
@@ -765,8 +724,8 @@ def step_one(at, state, seen, aside):
     queue.remove(item)
     # A review that leaves ends a failed batch's search for the review that broke it, so batches grow again.
     state.pop("limit", None)
-    if why and (why == FAILED or why.startswith(BROKE)):
-        why += what_failed(at.desk, at.repo, pr.get("headRefOid"))
+    if why and (why == merge_rules.FAILED or why.startswith((merge_rules.BROKE, f"checks {failures.RAN_OUT}"))):
+        why += failures.what_failed(at.desk, at.repo, pr.get("headRefOid"))
     if why:
         state["dropped"] = [one for one in state["dropped"] if one["pr"] != number]
         state["dropped"].append({"pr": number, "reason": why, "at": at.now, "head": pr.get("headRefOid")})
@@ -779,40 +738,131 @@ def step_one(at, state, seen, aside):
 
 # What the board and the command show.
 
-def shown(state, origin=None):
+def leads(state):
+    """The reviews the queue works on: its batch, while that still heads the queue, or else the first not set aside."""
+    prs = [item["pr"] for item in state["queue"]]
+    batch = state.get("batch", {}).get("prs", [])
+    if batch and prs[:len(batch)] == batch:
+        return batch
+    return [item["pr"] for item in state["queue"] if not item.get("aside")][:1]
+
+
+def move(state, number, beside, after):
     """
-    The queue as the inbox reads it: each queued review with what it waits on, and the stop that holds it when the queue
-    stopped on uncommitted changes to land it; why each dropped review left and the head it had then; and with
-    `origin`, how far main is ahead of origin and the push queue's state, as lib/pushes.py's shown gives them.
+    Moves review `number` right before review `beside` in the queue, or right `after` it, and returns None, or why it
+    can't. When that changes the reviews the queue works on, they wait their turn again, and the next tick starts with
+    the new first review. It ends a batch that no longer heads the queue, as batch_step says.
     """
-    queue, ahead = [], None
-    batched = set(state.get("batch", {}).get("prs", []))
-    for item in state["queue"]:
+    queue = state["queue"]
+    for one in (number, beside):
+        if not any(item["pr"] == one for item in queue):
+            return f"#{one} isn't in the merge queue."
+    if number == beside:
+        return f"#{number} can't move beside itself."
+    led = leads(state)
+    item = next(item for item in queue if item["pr"] == number)
+    queue.remove(item)
+    queue.insert(next(at for at, one in enumerate(queue) if one["pr"] == beside) + (1 if after else 0), item)
+    if leads(state) != led:
+        for one in queue:
+            if not one.get("aside"):
+                for key in ("began", "note", "stopped", "placed", "ahead"):
+                    one.pop(key, None)
+        # The person chose what goes first, so run_ahead leaves it there.
+        for one in queue:
+            if one["pr"] in leads(state)[:1]:
+                one["placed"] = True
+    return None
+
+
+def shown(state, origin=None, slots=None, sync=None):
+    """
+    The queue as the inbox reads it: each queued review in the order they merge, so one set aside on its own worktree
+    comes after those that go past it. Each has its `state`, `merging` for the review or batch the queue works on and
+    else `waiting`, with `since`, when that began in seconds since the epoch; what it waits on as `note`; and the stop
+    that holds it when the queue stopped on uncommitted changes to land it. One set aside has `aside`. The view also has
+    why each dropped review left and the head it had then; and with `origin`, how far main is ahead of origin and the
+    push queue's state, as lib/pushes.py's shown gives them. With `slots`, as lib/check_slots.py's describe gives them,
+    a queue that holds reviews also shows each check slot's holder, the checks that wait for a slot, and main's last
+    move, and each review whose check runs or waits carries it as `check`. With `sync`, the hold lib/landing.py's
+    sync_hold gives, it shows the hold's state and line, and the first review waits on it.
+    """
+    queue = []
+    leading = leads(state)
+    for place, item in enumerate(sorted(state["queue"], key=lambda item: bool(item.get("aside")))):
+        turn = place == 0 or item["pr"] in leading
         note = item.get("note") or "next to merge"
-        # A review set aside waits on its own worktree, and the queue goes past it.
-        if ahead is not None and item["pr"] not in batched and not item.get("aside"):
-            note = f"after #{ahead}"
-        if not item.get("aside"):
-            ahead = item["pr"]
-        one = {"pr": item["pr"], "note": note}
+        if sync and place == 0:
+            note = "waiting for main checkout sync" if sync["state"] == "running" else "held: the sync failed"
+        elif not turn and not item.get("aside"):
+            # A review under a fix keeps its note while another goes ahead of it.
+            passed = state["queue"][0].get("ahead")
+            note = note if passed is not True and passed == item["pr"] and item.get("note") else "waiting"
+        merging = turn and "began" in item and not sync and not item.get("stopped") and not item.get("aside")
+        one = {"pr": item["pr"], "note": note, "state": "merging" if merging else "waiting"}
+        since = item["began"] if merging else item.get("added")
+        if since is not None:
+            one["since"] = since
+        if slots and item["pr"] in slots["checks"]:
+            one["check"] = slots["checks"][item["pr"]]
         if item.get("stopped"):
             one["stopped"] = item["stopped"]
+        if item.get("aside"):
+            one["aside"] = True
         queue.append(one)
     view = {"queue": queue, "dropped": [{"pr": one["pr"], "reason": one["reason"], "head": one.get("head")}
                                         for one in state["dropped"]]}
+    if slots and queue:
+        view.update(slots=slots["slots"], waiting=slots["waiting"], moved=slots["moved"])
+    if sync:
+        view["sync"] = {"state": sync["state"], "text": landing.hold_said(sync)}
     if origin is not None:
         view.update(origin)
     return view
 
 
-def report(view, as_json):
+def slot_facts(checkout, repo, state, desk=None, now=None):
+    """
+    lib/check_slots.py's describe of the project's check slots, for a queue that holds reviews, or None. Without
+    `desk`, it reads a store of its own.
+    """
+    if not state["queue"]:
+        return None
+    own = desk is None
+    try:
+        desk = desk or store.Store(read_only=True)
+        return check_slots.describe(desk, repo, checkout, state, int(time.time() if now is None else now),
+                                    check_slots.slot_count(checkout, repo), checks.BASE)
+    except (store.StoreError, sqlite3.Error):
+        # The queue shows without them when the store can't say.
+        return None
+    finally:
+        if own and desk is not None:
+            desk.close()
+
+
+def queue_line(one, now):
+    """A queued review as `agent-desk merges` prints it, such as `#12 waiting 6 min: checks running 2 min`."""
+    span = f" {check_slots.minutes(max(0, now - one['since']))}" if "since" in one else ""
+    said = [] if one["note"] == one["state"] else [one["note"]]
+    if one.get("check"):
+        said.append(check_slots.check_text(one["check"], now))
+    return f"#{one['pr']} {one['state']}{span}" + (f": {' · '.join(said)}" if said else "")
+
+
+def report(view, as_json, now=None):
     if as_json:
         print(json.dumps(view))
         return
+    if view.get("sync"):
+        print(view["sync"]["text"][0].upper() + view["sync"]["text"][1:] + ".")
     if not view["queue"] and not view["dropped"]:
         print("No review waits to merge.")
+    for line in [view.get("moved"), *(one["text"] for one in view.get("slots", [])), *view.get("waiting", [])]:
+        if line:
+            print(line[0].upper() + line[1:] + ".")
     for one in view["queue"]:
-        print(f"#{one['pr']} merging: {one['note']}")
+        print(queue_line(one, int(time.time()) if now is None else now))
     for one in view["dropped"]:
         print(f"#{one['pr']} left the queue: {one['reason']}")
     line = pushes.describe(view)
@@ -823,36 +873,43 @@ def report(view, as_json):
 def main(argv):
     args = [arg for arg in argv[1:] if arg != "--json"]
     as_json = "--json" in argv
-    modes = ("status", "add", "remove", "tick", "cause")
-    if len(args) < 2 or args[0] not in modes or (args[0] in ("add", "remove", "cause")) != (len(args) > 2) \
+    side = args.pop(3) if len(args) == 5 and args[0] == "move" and args[3] in ("--before", "--after") else None
+    modes = ("status", "add", "remove", "move", "tick", "cause", "sync", "resume")
+    if len(args) < 2 or args[0] not in modes or (args[0] in ("add", "remove", "move", "cause")) != (len(args) > 2) \
+            or (args[0] == "move" and side is None) \
             or (args[0] == "cause" and len(args) != 3) or not all(arg.isdigit() for arg in args[2:]):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     mode, checkout, numbers = args[0], args[1], [int(arg) for arg in args[2:]]
     if mode == "cause":
-        said = cause(load(state_path(os.environ["GH_REPO"]), int(time.time())), numbers[0])
+        said = merge_rules.cause(load(state_path(os.environ["GH_REPO"]), int(time.time())), numbers[0])
         if said:
             print(said)
         return 0
-    if mode == "add" and store.author() == "agent":
-        # Merging stays the person's choice. Like the dispatcher's check of a request's author, this stops a run from
-        # queuing a merge by mistake, and a run that clears AGENT_DESK_RUN gets past it.
-        print("An agent run can't queue a merge: merging a review is yours to choose, from the page, the pane, or your "
-              "own terminal.", file=sys.stderr)
+    if mode in ("add", "move") and store.author() == "agent":
+        # Merging, and in what order, stays the person's choice. Like the dispatcher's check of a request's author,
+        # this stops a run from changing the queue by mistake, and a run that clears AGENT_DESK_RUN gets past it.
+        print(f"An agent run can't {'queue' if mode == 'add' else 'reorder'} a merge: merging a review is yours to "
+              "choose, from the page, the pane, or your own terminal.", file=sys.stderr)
         return 1
     repo = os.environ["GH_REPO"]
     path = state_path(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     say = (lambda line: print(line, file=sys.stderr)) if as_json else print
+    if mode in ("sync", "resume"):
+        return landing.retry(mode, checkout, path.with_suffix(".lock"), lock_path(checkout), say)
     at = None
     with open(path.with_suffix(".lock"), "w", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if mode in ("status", "tick") else 0))
         except BlockingIOError:
-            report(shown(load(path, int(time.time())), pushes.shown(checkout, repo)), as_json)
+            state = load(path, int(time.time()))
+            report(shown(state, pushes.shown(checkout, repo), slot_facts(checkout, repo, state),
+                         landing.sync_hold(checkout)), as_json)
             return 0
         now = int(time.time())
         state = load(path, now)
+        hold = landing.sync_hold(checkout)
         if mode == "add":
             for number in numbers:
                 state["dropped"] = [one for one in state["dropped"] if one["pr"] != number]
@@ -863,7 +920,17 @@ def main(argv):
                     say(f"#{number}: queued to merge.")
         elif mode == "remove":
             state["queue"] = [item for item in state["queue"] if item["pr"] not in numbers]
-        elif mode == "tick" and state["queue"]:
+        elif mode == "move":
+            why = move(state, *numbers, side == "--after")
+            if why:
+                print(why, file=sys.stderr)
+                return 1
+        elif mode == "tick" and state["queue"] and hold:
+            said = landing.hold_said(hold)
+            say(f"{said[0].upper()}{said[1:]}.")
+        elif mode == "tick" and (state["queue"] or "batch" in state):
+            # A queue emptied while its batch is tested still needs a tick to end the batch, even while a sync holds
+            # the queue, since that lands nothing and starts no check.
             desk = store.Store()
             try:
                 at = Tick(desk, repo, checkout, now, say, fixes.settings(Path(checkout) / ".agent-desk.json"))
@@ -877,11 +944,16 @@ def main(argv):
                 desk.close()
         if mode != "status":
             save(path, state)
-    if at is not None and at.landed:
-        landing.after_landing(checkout, at.landed, say, names, worktree_of, lock_path(checkout))
+    if at is not None:
+        try:
+            if at.landed:
+                landing.after_landing(checkout, at.landed, say, names, worktree_of, lock_path(checkout), repo)
+        finally:
+            at.release_sync()
     if mode == "tick":
         pushes.run_tick(checkout, repo, say)
-    report(shown(state, pushes.shown(checkout, repo)), as_json)
+    report(shown(state, pushes.shown(checkout, repo), slot_facts(checkout, repo, state), landing.sync_hold(checkout)),
+           as_json)
     return 0
 
 

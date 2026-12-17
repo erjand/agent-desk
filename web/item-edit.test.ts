@@ -139,11 +139,11 @@ test('Edit refuses a stale description, a bad title or description, and an unkno
     { status: 409, error: `#${number}'s description changed since the page read it` })
   assert.deepEqual(await editItem(desk, number, { title: ' \n ' }), { status: 400, error: 'a title can\'t be empty' })
   assert.deepEqual(await editItem(desk, number, { title: 'x'.repeat(MAX_TITLE + 1) }),
-    { status: 400, error: `a title holds at most ${MAX_TITLE} characters` })
+    { status: 400, error: `a title can be up to ${MAX_TITLE} characters long` })
   assert.deepEqual(await editItem(desk, number, { body: 'x'.repeat(MAX_COMMENT + 1), version }),
-    { status: 400, error: `a description holds at most ${MAX_COMMENT} characters` })
+    { status: 400, error: `a description can be up to ${MAX_COMMENT} characters long` })
   const malformed = { status: 400,
-    error: 'an edit names a new title, a new description with the version it replaces, or labels to add or remove' }
+    error: 'an edit needs a new title, a new description with the version it replaces, or labels to add or remove' }
   assert.deepEqual(await editItem(desk, number, { body: 'No version.' }), malformed)
   assert.deepEqual(await editItem(desk, number, { title: 'Both', body: 'At once.', version }), malformed)
   assert.deepEqual(await editItem(desk, number, {}), malformed)
@@ -218,9 +218,11 @@ test('the Labels picker refuses the labels the store keeps as a state, a bad nam
   const number = newIssue('Fix the latch.')
   await editItem(desk, number, { addLabels: ['bug'] })
   for (const state of ['agent-ready', 'in-progress', 'waiting', 'needs-design', 'on-hold']) {
-    for (const sent of [{ addLabels: [state] }, { removeLabels: [state] }, { addLabels: ['web', state] }]) {
-      assert.deepEqual(await editItem(desk, number, sent), { status: 400, error: `the page leaves ${state} to the`
-        + ' card\'s buttons and the agent\'s runs, since the store keeps it as the issue\'s state' }, state)
+    // Taking needs-design off an issue outside that state writes nothing, as for any label it lacks.
+    for (const sent of [{ addLabels: [state] }, { addLabels: ['web', state] },
+      ...state === 'needs-design' ? [] : [{ removeLabels: [state] }]]) {
+      assert.deepEqual(await editItem(desk, number, sent), { status: 400, error: `${state} is the issue's state in the`
+        + ' store. The card\'s buttons and the agent\'s runs change it' }, state)
     }
   }
   for (const name of ['', ' bug', 'bug ', 'a,b', 'two\nlines', 'x'.repeat(MAX_LABEL + 1), 7, null]) {
@@ -230,17 +232,34 @@ test('the Labels picker refuses the labels the store keeps as a state, a bad nam
       String(name))
   }
   const malformed = { status: 400,
-    error: 'an edit names a new title, a new description with the version it replaces, or labels to add or remove' }
+    error: 'an edit needs a new title, a new description with the version it replaces, or labels to add or remove' }
   assert.deepEqual(await editItem(desk, number, { addLabels: 'bug' }), malformed)
   assert.deepEqual(await editItem(desk, number, { addLabels: [], removeLabels: [] }), malformed)
   assert.deepEqual(await editItem(desk, number, { title: 'Both', addLabels: ['web'] }), malformed)
   assert.deepEqual(await editItem(desk, number, { body: 'Both', version: bodyVersion('Fix the latch.'),
     removeLabels: ['bug'] }), malformed)
   assert.deepEqual(await editItem(desk, number, { addLabels: ['web'], removeLabels: ['web'] }),
-    { status: 400, error: 'a label is added or removed, not both' })
+    { status: 400, error: "you can't add and remove the same label" })
   assert.deepEqual(await editItem(desk, 999, { addLabels: ['web'] }), { status: 404, error: 'no such issue or review' })
   assert.deepEqual(storedLabels('me/yard', number), ['bug'])
   assert.equal(stateOf(number), 'open')
+})
+
+test('an issue in Needs Design shows needs-design among its labels, and the Labels picker takes it off, which moves the '
+  + 'issue to Open and keeps its other labels', async () => {
+  const number = newIssue('Pick the hinge.')
+  storeFixture(`store.edit("me/yard", ${number}, add_labels=["backlog", "web", "needs-design"])`, storePath())
+  const shown = () => issuePreviewOf(desk, number)?.labels.map(label => label.name)
+  assert.equal(stateOf(number), 'needs-design')
+  assert.deepEqual(shown(), ['backlog', 'needs-design', 'web'])
+  assert.deepEqual(await editItem(desk, number, { removeLabels: ['web'] }), { labels: ['backlog', 'needs-design'] })
+  assert.deepEqual(await editItem(desk, number, { removeLabels: ['needs-design'] }), { labels: ['backlog'] })
+  assert.equal(stateOf(number), 'open')
+  assert.deepEqual(shown(), ['backlog'])
+  // An issue that left Needs Design since the page read it, as when a run claimed it, keeps its state.
+  storeFixture(`store.edit("me/yard", ${number}, add_labels=["in-progress"])`, storePath())
+  assert.deepEqual(await editItem(desk, number, { removeLabels: ['needs-design'] }), { labels: ['backlog'] })
+  assert.equal(stateOf(number), 'in-progress')
 })
 
 test('the page\'s Labels picker writes through /api/edit, where backlog goes on as a label, as issue edit puts it',
@@ -253,8 +272,8 @@ test('the page\'s Labels picker writes through /api/edit, where backlog goes on 
     assert.deepEqual(await postTo('/api/edit', { desk: 'yard', number, removeLabels: ['backlog'] }),
       { status: 200, data: { labels: [] } })
     assert.deepEqual(await postTo('/api/edit', { desk: 'yard', number, addLabels: ['agent-ready'] }),
-      { status: 400, data: { error: 'the page leaves agent-ready to the card\'s buttons and the agent\'s runs, since'
-        + ' the store keeps it as the issue\'s state' } })
+      { status: 400, data: { error: 'agent-ready is the issue\'s state in the store. The card\'s buttons and the'
+        + ' agent\'s runs change it' } })
     assert.deepEqual(await postTo('/api/edit', { desk: 'yard', number, addLabels: ['a,b'] }),
       { status: 400, data: { error: LABEL_RULE } })
     assert.deepEqual(await postTo('/api/edit', { desk: 'yard', number: 999, addLabels: ['web'] }),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Asks for an agent on each review from an agent/<slug> branch that conflicts with main, to merge main and resolve
-# them, or whose checks the merge queue found main broke, to adapt it to main:
+# them, whose checks the merge queue found main broke, to adapt it to main, or whose own check failed, to fix it:
 #   agent-desk fixes tick [--json]     ask for the fixes due, as the chore timer does every 5 minutes; each status and
 #                                      tick saves the plan the inbox's board shows
 #   agent-desk fixes status [--json]   show each review due a fix and what its fix waits on, and ask for nothing
@@ -8,8 +8,6 @@
 # reviews are due and asks for each fix with `agent-desk request fix <n>`, which the dispatcher starts as a unit.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 fixes_main() {
     mode=${1:-status}
     source "$(dirname "$0")/common.sh"

@@ -6,7 +6,8 @@
     python3 chore_repeat.py show <repo>                          prints {skill: runs left, or "forever"} as JSON
 
 `agent-desk chore` sets the count as it starts the first run, and run-chore.sh asks `next` when a run ends. A failed
-run stops the queue, so a broken chore doesn't loop.
+run stops the queue, so a broken chore doesn't loop. A run killed before run-chore.sh asks, because it timed out, was
+stopped, or was lost, stops the queue through `drop`, which the exit handler in lib/run_end.py and the dispatcher call.
 """
 
 import fcntl
@@ -65,19 +66,26 @@ def take_next(data, repo, skill, status):
     return True
 
 
+def drop(repo, skill, path=None):
+    """Ends the chore's queue, so it runs no more after the run going now."""
+    with queues(path) as data:
+        data.get(repo, {}).pop(skill, None)
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     command, repo = argv[1], argv[2]
+    if command == "stop" and len(argv) == 4:
+        drop(repo, argv[3])
+        return 0
     with queues() as data:
         if command == "set" and len(argv) == 5:
             set_times(data, repo, argv[3], argv[4])
         elif command == "next" and len(argv) == 5:
             again = take_next(data, repo, argv[3], int(argv[4]))
             print("again" if again else "done")
-        elif command == "stop" and len(argv) == 4:
-            data.get(repo, {}).pop(argv[3], None)
         elif command == "show":
             print(json.dumps(data.get(repo, {})))
         else:

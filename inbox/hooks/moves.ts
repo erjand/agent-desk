@@ -1,14 +1,26 @@
 // How the board changes the moment the person presses a button, before the board's next read shows the move. Like
 // board.ts, it imports no Claude Code module and no Node module, so the pane and the web server share it.
-import type { Board, Row, RowAction } from '../types'
+import type { Board, MergePlace, Row, RowAction } from '../types'
 
 /** A PR row's name in a toast or a note, with the issue an agent PR's branch works: PR #189 (#164), or PR #190. */
 export function prName(row: Pick<Row, 'number' | 'issue'>): string {
   return `PR #${row.number}${row.issue === undefined ? '' : ` (#${row.issue})`}`
 }
 
+/** The issue a row works, whose number the row carries as `issue` when it names the issue's review. */
+export function issueNumber(row: Pick<Row, 'number' | 'issue'>): number | undefined {
+  return row.issue ?? row.number
+}
+
+// How a review's row says its failed run ended, at the start of its note, as withFailure in units.ts words it.
+const RUN_FAILURE = /^(?:auto-fix|agent run) (?:failed|timed out)(?=:|$)/
+
 /** What a new row in Needs you says as a toast. */
 export function announce(row: Row): string {
+  const failure = row.pr ? RUN_FAILURE.exec(row.note ?? '')?.[0] : undefined
+  if (failure !== undefined) {
+    return `${prName(row)}: ${failure}`
+  }
   if (row.key.startsWith('pr-')) {
     return row.text.startsWith('conflicts') ? `${prName(row)} has merge conflicts` : `${prName(row)} is ready for review`
   }
@@ -19,13 +31,13 @@ export function announce(row: Row): string {
     return `The ${row.text}`
   }
   if (row.key.startsWith('stopped-')) {
-    return `#${row.number}'s agent stopped before its PR was ready`
+    return `#${issueNumber(row)}'s agent stopped before its PR was ready`
   }
   if (row.key.startsWith('draft-')) {
-    return `${prName(row)} is a draft its agent finished`
+    return `${prName(row)} is a draft, and its agent has finished`
   }
   if (row.key.startsWith('stacked-')) {
-    return `#${row.number}'s work merged with its base PR; close the issue`
+    return `#${row.number}'s work merged with its base PR. Close the issue.`
   }
   return `An agent run failed: ${row.text.replace(/^failed\s+/, '')}`
 }
@@ -72,33 +84,35 @@ export function moveToBacklog(shown: Board, row: Row): Board {
 }
 
 /** Merging's row for a PR in the merge queue, with what it waits on, and `stopped` for one the queue stopped on. */
-export function mergingRow(title: string, note: string, ref: Pick<Row, 'number' | 'issue' | 'pr' | 'url'>,
-  state?: 'stopped'): Row {
-  return { key: `merging-${ref.number}`, text: `${title}  (${note})`, ...ref, title, ...(state ? { state } : {}), note,
-    actions: ['open'] }
+export function mergingRow(title: string, note: string | undefined, ref: Pick<Row, 'number' | 'issue' | 'pr' | 'url'>,
+  merge: MergePlace, state?: 'stopped'): Row {
+  return { key: `merging-${ref.number}`, text: `${title}  (${note ?? merge.state})`, ...ref, title,
+    ...(state ? { state } : {}), ...(note ? { note } : {}), merge, actions: ['open'] }
 }
 
 /** The board with a PR moved from Needs You to the end of the merge queue in Merging. */
 export function moveToMerging(shown: Board, row: Row): Board {
-  const merging = mergingRow(row.title ?? row.text.replace(/^review\s+/, ''), 'queued',
-    { number: row.number, issue: row.issue, pr: true, url: row.url })
-  return { ...shown, needs: shown.needs.filter(one => one.key !== row.key),
-    merging: [...(shown.merging ?? []).filter(one => one.key !== merging.key), merging] }
+  const others = (shown.merging ?? []).filter(one => one.key !== `merging-${row.number}`)
+  const merging = mergingRow(row.title ?? row.text.replace(/^review\s+/, ''), undefined,
+    { number: row.number, issue: row.issue, pr: true, url: row.url },
+    { rank: others.filter(one => one.merge).length + 1, state: 'waiting' })
+  return { ...shown, needs: shown.needs.filter(one => one.key !== row.key), 
+    merging: withListMoves([...others, merging]) }
 }
 
 /** Queued's row for a ready PR whose agent went back to it and waits for a free agent runner. */
 export function fixingRow(title: string, conflicts: boolean, ref: Pick<Row, 'number' | 'issue' | 'pr' | 'url'>): Row {
-  const note = conflicts ? 'fixing conflicts' : 'back to its PR'
+  const note = conflicts ? 'fixing conflicts' : 'going back to its PR'
   return { key: `rerun-pr-${ref.number}`, text: `${title}  (${note})`, ...ref, title, note, actions: ['open'] }
 }
 
 /**
- * The board with a conflicted or failing PR, or a draft whose checks fail or that conflicts with main, moved from Needs
- * You to Queued after the other agents sent back to their reviews and ahead of the queued issues, once its agent was
- * asked to fix it.
+ * The board with a PR or a draft moved from Needs You to Queued after the other agents sent back to their reviews and
+ * ahead of the queued issues, once its agent was asked to fix it or its failed agent run was asked to run again.
  */
 export function moveToFixing(shown: Board, row: Row): Board {
-  const conflicts = row.state === 'draft' ? row.conflicts === true : row.state !== 'failing'
+  const conflicts = row.state === 'draft' ? row.conflicts === true
+    : row.state !== 'failing' && row.state !== 'review'
   const queued = fixingRow(row.title ?? row.text.replace(/^(conflicts|failing|draft)\s+/, ''), conflicts,
     { number: row.number, issue: row.issue, pr: row.pr, url: row.url })
   const rest = shown.queued.filter(one => one.key !== queued.key)
@@ -119,16 +133,20 @@ export function moveToReview(shown: Board, row: Row): Board {
   return { ...shown, needs: shown.needs.map(one => (one.key === row.key ? review : one)) }
 }
 
-/** The board with a failed run left out of Needs You, once it was asked to run again. */
+/**
+ * The board with a failed run left out of Needs You, once it was asked to run again. A review's row that carries the
+ * run as its `rerun` moves to Queued.
+ */
 export function moveToRetried(shown: Board, row: Row): Board {
-  return { ...shown, needs: shown.needs.filter(one => one.key !== row.key) }
+  return row.run === undefined ? moveToFixing(shown, row)
+    : { ...shown, needs: shown.needs.filter(one => one.key !== row.key) }
 }
 
 /** The board with a stopped issue moved from Needs You to Queued, once Continue started its agent again. */
 export function moveToRestarted(shown: Board, row: Row): Board {
   const title = row.title ?? row.text.replace(/^stopped\s+/, '')
-  const queued: Row = { key: `restart-${row.number}`, text: `${title}  (continuing)`, number: row.number, url: row.url,
-    title, note: 'continuing', actions: ['open'] }
+  const queued: Row = { key: `restart-${row.number}`, text: `${title}  (continuing)`, number: row.number,
+    ...(row.pr ? { issue: row.issue, pr: true } : {}), url: row.url, title, note: 'continuing', actions: ['open'] }
   return { ...shown, needs: shown.needs.filter(one => one.key !== row.key),
     queued: [...shown.queued.filter(one => one.key !== queued.key), queued] }
 }
@@ -175,11 +193,14 @@ function inPlaces(queued: Row[], ordered: Row[]): Row[] {
 
 /** The moves of an issue in its project's start order: one place up, one place down, to the top, or to the bottom. */
 export type OrderMove = 'up' | 'down' | 'top' | 'bottom'
-const ORDER_MOVES = new Set<RowAction>(['up', 'down', 'top', 'bottom'])
+export const ORDER_MOVES = new Set<RowAction>(['up', 'down', 'top', 'bottom'])
 
-/** Whether a Queued row stands for an issue with a place in its project's start order: a queued or waiting one. */
+/**
+ * Whether a Queued row stands for an issue with a place in its project's start order: a queued or waiting one, or one
+ * whose follow-up or discussion waits.
+ */
 export function inOrder(row: Pick<Row, 'key'>): boolean {
-  return row.key.startsWith('queued-') || row.key.startsWith('waiting-')
+  return row.key.startsWith('queued-') || row.key.startsWith('waiting-') || row.key.startsWith('asked-')
 }
 
 /** Whether Queued's rows hold two or more queued or waiting issues, an order a sort could change. */
@@ -216,11 +237,14 @@ export function moveInOrder(shown: Board, row: Row, where: OrderMove | number): 
   return { ...shown, queued: inPlaces(shown.queued, moved) }
 }
 
-/** The board's sections that list their issues in the project's list order, the one `agent-desk list order` sets. */
-export type ListSection = 'next' | 'blocked' | 'design' | 'backlog' | 'ideas'
+/**
+ * The board's sections whose rows move beside one another: Merging's reviews, in the merge queue's order, and the issues
+ * of the rest, in the project's list order, the one `agent-desk list order` sets.
+ */
+export type ListSection = 'merging' | 'next' | 'blocked' | 'design' | 'backlog' | 'ideas'
 // Each list section's rows by the prefix of their keys. Blocked's rows that wait on a stacked PR's base take keys of
-// their own, so they hold no place in the list order.
-const LIST_KEYS: [string, ListSection][] = [['next-', 'next'], ['blocked-', 'blocked'], ['decide-', 'design'],
+// their own, so they hold no place in the list order, as do the reviews the merge queue set aside.
+const LIST_KEYS: [string, ListSection][] = [['merging-', 'merging'], ['next-', 'next'], ['blocked-', 'blocked'], ['decide-', 'design'],
   ['backlog-', 'backlog'], ['idea-', 'ideas']]
 
 /** The list section a row stands for an issue in, from its key, or null for a row with no place in the list order. */
@@ -239,9 +263,15 @@ export function withListMoves(rows: Row[]): Row[] {
     : { ...one, actions: withOrderMoves(one.actions, index++, count) }))
 }
 
+/** Merging's rows with their places in the merge queue counted again, after one moved. */
+function ranked(rows: Row[]): Row[] {
+  let rank = 0
+  return rows.map(one => (one.merge ? { ...one, merge: { ...one.merge, rank: ++rank } } : one))
+}
+
 /** The board with each list section's rows given the moves their places allow, after a row left or joined one. */
 function relisted(shown: Board): Board {
-  return { ...shown, next: withListMoves(shown.next), blocked: withListMoves(shown.blocked),
+  return { ...shown, merging: withListMoves(shown.merging), next: withListMoves(shown.next), blocked: withListMoves(shown.blocked),
     design: withListMoves(shown.design), backlog: withListMoves(shown.backlog), ideas: withListMoves(shown.ideas) }
 }
 
@@ -313,5 +343,5 @@ export function moveInList(shown: Board, row: Row, where: OrderMove | ListMove):
   moved.splice(to, 0, moving)
   let next = 0
   const placed = rows.map(one => (listSection(one) === null ? one : moved[next++] as Row))
-  return { ...shown, [section]: withListMoves(placed) }
+  return { ...shown, [section]: withListMoves(section === 'merging' ? ranked(placed) : placed) }
 }

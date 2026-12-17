@@ -205,12 +205,15 @@ test('a review\'s files come from git diff main...branch, with their status, its
     { kind: 'add', new: 4, text: 'four' },
     { kind: 'note', text: 'No newline at end of file' },
   ])
-  // The failed first attempt stands while its retry waits, linked to its log on the page.
-  assert.deepEqual(pr.checks, [{ name: 'test', state: 'failure', url: '/api/check-log?desk=game&check=1' }])
+  // The failed first attempt, linked to its log on the page, and the retry that waits.
+  assert.deepEqual(pr.checks, [{ name: 'test', state: 'failure', url: '/api/check-log?desk=game&check=1', attempt: 1 },
+    { name: 'test', state: 'queued', attempt: 2 }])
   assert.deepEqual(pr.issues, [{ number: 4, title: 'Paint the fence', url: '#game:4' }])
   assert.equal(pr.body, '<p>Fixes <a class="issue-link" href="#game:4">#4</a>.</p>\n')
   // The line comment belongs to the diff, so the conversation leaves it out.
   assert.deepEqual(pr.comments.map(one => [one.author.login, one.html]), [['agent', '<p>Ready for review.</p>\n']])
+  // No run worked on it, so its sidebar leaves Time Worked out.
+  assert.deepEqual(pr.runs, [])
   assert.equal(await previewOf(desk, 4), null)
 })
 
@@ -321,10 +324,20 @@ test('the repository\'s own pictures go through the asset route, and others stay
     + '<img src="https://github.com/org/other/blob/main/a.png?raw=true">')
 })
 
-test('a picture comes from origin\'s copy of its branch in the main checkout', async () => {
-  assert.deepEqual(await pictureOf(desk, 'pr-assets', '6/shot.png'), PICTURE)
-  assert.equal(await pictureOf(desk, 'pr-assets', '6/missing.png'), null)
-})
+test('a picture comes from origin\'s copy of its branch in the main checkout, and a missing one logs nothing',
+  async () => {
+    assert.deepEqual(await pictureOf(desk, 'pr-assets', '6/shot.png'), PICTURE)
+    const logged: unknown[] = []
+    const real = console.error
+    console.error = (...args: unknown[]) => { logged.push(...args) }
+    try {
+      assert.equal(await pictureOf(desk, 'pr-assets', '6/missing.png'), null)
+      assert.equal(await pictureOf(desk, 'no-such-branch', '6/shot.png'), null)
+    } finally {
+      console.error = real
+    }
+    assert.deepEqual(logged, [])
+  })
 
 test('the asset route serves only pictures named plainly', () => {
   assert.equal(pictureType('pr-assets', '227/after-1.jpg'), 'image/jpeg')
@@ -440,7 +453,7 @@ test('the page\'s line comments wait for Send to agent, which sends them once in
   // An issue's comments take no line, a head must name a commit, and the file must be one the diff changes.
   assert.deepEqual(await postLineComment(desk, 4, 'a.txt', 1, null, 'Here.'), { status: 404, error: 'no such review' })
   assert.deepEqual(await postLineComment(desk, 13, 'hinge.txt', 1, '--output=x', 'Here.'),
-    { status: 400, error: 'a head names a commit' })
+    { status: 400, error: 'the head must be a commit' })
   assert.deepEqual(await postLineComment(desk, 13, 'a.txt', 1, null, 'Here.'),
     { status: 409, error: '#13 doesn\'t change a.txt' })
   // A merged review takes none either.
@@ -498,9 +511,9 @@ test('Send to agent names the head an older line comment was made on, and its li
     const last = db.prepare('SELECT body FROM comments WHERE number = 12 ORDER BY id DESC LIMIT 1').get()
     assert.equal(last?.body, '@agent Please address my line comments on the diff.\n\n**Line comments**\n\n'
       + `- \`posts.txt\` line 2 at ${first}, now line 3:\n\n  > Moves down one.\n\n`
-      + `- \`posts.txt\` line 5 at ${first}, a line a commit since changed:\n\n  > Changed since.\n\n`
+      + `- \`posts.txt\` line 5 at ${first}, since changed by a later commit:\n\n  > Changed since.\n\n`
       + '- `posts.txt` line 6:\n\n  > Made on the newest.\n\n'
-      + '- `posts.txt` line 1 at 0123abc, a commit git here no longer has:\n\n  > Made on a head git lost.')
+      + '- `posts.txt` line 1 at 0123abc, which git no longer has:\n\n  > Made on a head git lost.')
   } finally {
     db.close()
   }
@@ -510,7 +523,7 @@ test('Send to agent on a review whose branch no agent works sends nothing and sa
   storeFixture(['store.create("me/game", "review", "By hand", branch="mine/fence")',
     'store.comment("me/game", 15, "Here.", path="a.txt", line=1)'].join('\n'), storePath())
   assert.equal(await sendToAgent(desk, 15, 'Please.'),
-    'no agent works mine/fence, so nothing was sent; only agent/<slug> branches have one')
+    'no agent works on mine/fence, so the comment wasn\'t sent. Only agent/<slug> branches have an agent')
   assert.equal(unsentOf(desk, 15).length, 1)
 })
 
@@ -656,11 +669,12 @@ test('an issue\'s comment box sends its text to the agent through /api/comment, 
     assert.equal((await postTo('/api/comment', { desk: 'game', number: plain, text: 'Just a note.' })).status, 201)
     assert.deepEqual(await postTo('/api/comment', { desk: 'game', number: closed, text: 'Think it over.',
       toAgent: true }),
-    { status: 409, data: { error: `#${closed} is closed, so Send to Agent from its comment box starts nothing` } })
+    { status: 409,
+      data: { error: `#${closed} is closed, so Send to Agent from its comment box doesn't start anything` } })
     for (const number of [6, 7, 999]) {
       assert.deepEqual(await postTo('/api/comment', { desk: 'game', number, text: 'Think it over.', toAgent: true }),
         { status: 409,
-          data: { error: `#${number} isn't an issue, so Send to Agent from its comment box starts nothing` } })
+          data: { error: `#${number} isn't an issue, so Send to Agent from its comment box doesn't start anything` } })
     }
     const db = new DatabaseSync(storePath(), { readOnly: true })
     try {
@@ -771,3 +785,44 @@ store.comment(p, issue, "Please check the finish.", to_agent=True)
     assert.equal(sent.toAgent, true)
     assert.match(sent.html, /@agent Please check the finish/)
   })
+
+test('the Checks tab lists both attempts of a check that got two, the first on top, each with its log', async () => {
+  // How each attempt of a head's check ended, and what a later check of the same head does, such as a re-check.
+  const cases = [
+    { ends: ['failed', 'timed-out'], shown: ['1 failure', '2 timed_out'] },
+    { ends: ['timed-out', 'failed'], shown: ['1 timed_out', '2 failure'] },
+    { ends: ['failed', 'failed'], shown: ['1 failure', '2 failure'] },
+    { ends: ['timed-out', 'timed-out'], shown: ['1 timed_out', '2 timed_out'] },
+    { ends: ['failed', 'passed'], shown: ['1 failure', '2 success'] },
+    { ends: ['failed', 'running'], shown: ['1 failure', '2 in_progress'] },
+    { ends: ['passed'], shown: ['success'] },
+    // The last result stands while a re-check waits, and a re-check that ended takes its place.
+    { ends: ['failed', 'passed'], later: ['queued'], shown: ['1 failure', '2 success'] },
+    { ends: ['failed', 'passed'], later: ['passed'], shown: ['success'] },
+    { ends: ['passed'], later: ['failed', 'timed-out'], shown: ['1 failure', '2 timed_out'] },
+  ]
+  storeFixture(`import json
+p = "me/game"
+def work(check, ends):
+    for status in ends:
+        if status != "queued":
+            store.check_started(check, f"/logs/{check}.log")
+        if status not in ("queued", "running"):
+            store.check_ended(check, status, rerun=status != "passed")
+        check += 1
+for number, case in enumerate(json.loads(${JSON.stringify(JSON.stringify(cases))}), 2001):
+    branch, head = f"agent/pair-{number}", f"h{number}"
+    store.create(p, "review", "A pair of attempts", branch=branch, head_sha=head, number=number)
+    work(store.check_queue(p, branch, head), case["ends"])
+    if "later" in case:
+        work(store.check_queue(p, branch, head, "main", "b2", recheck=True), case["later"])
+`, storePath())
+  for (const [at, { ends, later, shown }] of cases.entries()) {
+    const checks = (await previewOf(desk, 2001 + at))?.checks ?? []
+    const said = JSON.stringify([ends, later])
+    assert.deepEqual(checks.map(check => [check.attempt, check.state].filter(Boolean).join(' ')), shown, said)
+    // Each attempt opens its own log.
+    assert.equal(new Set(checks.map(check => check.url)).size, checks.length, said)
+    assert.ok(checks.every(check => check.url), said)
+  }
+})

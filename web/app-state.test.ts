@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { actionLabel, clickedItem, CONFIRMS, firstTab, foldAll, FORWARD, githubRows, hotkeyOf, INSTANT, itemHref,
-  LABELS, listedCard, runnerProjects, select, showRun, slotRows, STAGES, startCollapsed, startFolds, toggleSide, ui }
-  from './app-state.js'
+import { actionLabel, clickedItem, CONFIRMS, firstTab, followsLog, foldAll, FORWARD, githubRows, hotkeyOf, INSTANT,
+  itemHref, LABELS, listedCard, post, runnerProjects, select, showRun, slotRows, STAGES, startCollapsed, startFolds, toggleSide,
+  ui } from './app-state.js'
 
 test('a plain left click on a link to an item on the page names it, and a modified click or other link none', () => {
   Object.assign(globalThis, { location: new URL('http://localhost:7480/') })
@@ -47,7 +47,7 @@ test('a failed run\'s card shows its Agent Log when the run worked an issue, and
   assert.equal(ui.detailTab, null)
 })
 
-test('a card in Needs You or Merging with a review opens on Review, and any other card on Issue', () => {
+test('a card in Needs You or Merging, or a visited review, opens on Review, and any other card on Issue', () => {
   assert.equal(firstTab({ stage: 'needs' }, true), 'review')
   assert.equal(firstTab({ stage: 'merging' }, true), 'review')
   assert.equal(firstTab({ stage: 'open' }, true), 'issue')
@@ -55,10 +55,28 @@ test('a card in Needs You or Merging with a review opens on Review, and any othe
   assert.equal(firstTab({ stage: 'needs' }, false), 'issue')
   assert.equal(firstTab({ stage: 'merging' }, false), 'issue')
   assert.equal(firstTab({ stage: 'open' }, false), 'issue')
+  // The card `visit` makes for a review, with or without its issue, opens on the review.
+  assert.equal(firstTab({ id: 'game:visit-11', desk: 'game', number: 10, pr: 11 }, true), 'review')
+  assert.equal(firstTab({ id: 'game:visit-10', desk: 'game', number: 10 }, false), 'issue')
   // Selecting a card, as a click, j and k, or a link does, goes back to its first tab.
   ui.detailTab = 'files'
   select('game:41')
   assert.equal(ui.detailTab, null)
+})
+
+test('a working chore\'s card opens on its Agent Log, which follows the agent while it works', () => {
+  const chore = { id: 'game:run-unit-5', desk: 'game', stage: 'working', runner: 'chore', choreRun: 5 }
+  assert.equal(firstTab(chore, false), 'log')
+  ui.detailTab = null
+  assert.equal(followsLog(chore), true)
+  // An issue's card follows its log only once the person picks the tab, and only while its agent works.
+  const issue = { id: 'game:12', desk: 'game', stage: 'working', number: 12 }
+  assert.equal(followsLog(issue), false)
+  ui.detailTab = 'log'
+  assert.equal(followsLog(issue), true)
+  assert.equal(followsLog({ ...issue, stage: 'open' }), false)
+  assert.equal(followsLog(undefined), false)
+  ui.detailTab = null
 })
 
 test('the GitHub group lists each project\'s main and branch rows, healthy, waiting, or failed, and the backup once',
@@ -292,4 +310,23 @@ test('every action asks to confirm or sits on the short list of those that act a
   assert.deepEqual(actions.filter(action => CONFIRMS.has(action) === INSTANT.has(action)), [])
   assert.deepEqual([...CONFIRMS, ...INSTANT].filter(action => !actions.includes(action)), [])
   assert.deepEqual([...INSTANT].sort(), ['bottom', 'down', 'resume', 'top', 'up'])
+})
+
+test('a post the server failed toasts where its log is, and one it refused toasts its reason alone', async () => {
+  const realFetch = globalThis.fetch
+  let status = 502
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: 'the store refused the close' }),
+    { status })) as typeof fetch
+  ui.toasts = []
+  try {
+    assert.equal(await post('/api/act', {}, 'Kiln'), null)
+    status = 409
+    assert.equal(await post('/api/act', {}), null)
+    assert.deepEqual(ui.toasts.map(one => one.text), [
+      'Kiln: the store refused the close. See journalctl --user -u agent-desk-web.',
+      'The server refused: the store refused the close.'])
+  } finally {
+    globalThis.fetch = realFetch
+    ui.toasts = []
+  }
 })

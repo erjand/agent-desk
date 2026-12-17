@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 
 import { audit, auditMessage, claimTip, closeResources, cpuOf, memoryFacts, openResources, Resources, RESOURCES_MS,
-  sizeOf }
+  sizeOf, updatedAt }
   from './app-resources.js'
 import { select, ui } from './app-state.js'
 
@@ -123,7 +123,7 @@ test('the memory figures say what the dispatcher keeps for you, what is free for
   assert.equal(memoryFacts({ ...reading.memory, claimed: 20 * GB })[5]?.[1], '0 MB')
   // Each figure says what it counts.
   assert.ok(memoryFacts(reading.memory).every(([, , tip]) => typeof tip === 'string' && tip.length > 0))
-  assert.match(String(memoryFacts(reading.memory)[5]?.[2]), /the free figure a waiting run's reason gives/)
+  assert.match(String(memoryFacts(reading.memory)[5]?.[2]), /A waiting run's reason quotes this figure/)
 })
 
 test('a claim\'s tip says what it claimed at start, when it may shrink or how far it has, and what it holds back',
@@ -179,7 +179,7 @@ test('a view with nothing to list says so in each group', () => {
   ui.resources = { open: true, data: { ...reading, units: [], waiting: [], apps: [] }, error: null }
   const text = squash(textOf(draw(Resources())))
   assert.ok(text.includes('No agent-desk unit is running.'))
-  assert.ok(text.includes('The dispatcher holds no run for memory.'))
+  assert.ok(text.includes('No run is waiting for memory.'))
   assert.ok(text.includes('No process outside agent-desk was read.'))
 })
 
@@ -188,8 +188,19 @@ test('before its first reading the view says it reads, and a failed read says wh
   assert.ok(squash(textOf(draw(Resources()))).includes('Reading the machine…'))
   ui.resources = { open: true, data: reading, error: 'the server answered 500' }
   const text = squash(textOf(draw(Resources())))
-  assert.ok(text.includes("The machine couldn't be read: the server answered 500"))
+  assert.ok(text.includes("Couldn't read the machine's figures: the server answered 500"))
   assert.ok(text.includes('Agent-desk runs'))
+})
+
+test('the view says when it read the machine as the header says when it read a board', () => {
+  const at = new Date(2026, 10, 16, 9, 5, 42)
+  const offset = -at.getTimezoneOffset()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const zone = `${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}${pad(Math.abs(offset) % 60)}`
+  assert.equal(updatedAt(at.toISOString()), `09:05 ${zone}`)
+  assert.equal(updatedAt('not a time'), '')
+  ui.resources = { open: true, data: reading, error: null }
+  assert.ok(squash(textOf(draw(Resources()))).includes(`Updated ${updatedAt(reading.at)}`))
 })
 
 test('opening the view closes the New Issue form, reads the machine now and every 10 seconds, and stops once closed',
@@ -223,7 +234,7 @@ test('a failed read keeps the last reading and says why; selecting a card closes
 test('the audit message runs the report skill on the memory free, the reserve, the claims, and each run held for memory', () => {
   const message = auditMessage(reading)
   const [first, ...rest] = message.split('\n')
-  assert.match(first ?? '', /^\/agent-desk:resource-report The Resources view read at .+: 12\.5 GB of 64\.0 GB memory /)
+  assert.match(first ?? '', /^\/agent-desk:resource-report The Resources view read at \d\d:\d\d: 12\.5 GB of 64\.0 GB memory /)
   assert.ok(first?.endsWith('memory free, 8.0 GB kept for me by the dispatcher, 4.5 GB free for runs above it, '
     + '9.6 GB claimed by running runs, 2.9 GB free after claims, 4.0 GB of 32.0 GB swap free.'), first)
   assert.deepEqual(rest,
@@ -231,7 +242,7 @@ test('the audit message runs the report skill on the memory free, the reserve, t
   const quiet = auditMessage({ ...reading, waiting: [],
     memory: { ...reading.memory, reserve: null, claimed: null, swapTotal: 0 } })
   assert.ok(quiet.includes("memory free, the dispatcher's reserve unread, no swap.\n"), quiet)
-  assert.ok(quiet.endsWith('The dispatcher holds no run for memory.'), quiet)
+  assert.ok(quiet.endsWith('No run is waiting for memory.'), quiet)
   assert.equal(auditMessage(null), '/agent-desk:resource-report')
 })
 
@@ -256,6 +267,6 @@ test('Audit with Claude is disabled, and says why in its title, while the Chat r
   for (const state of [{ running: true, sending: false }, { running: false, sending: true }]) {
     Object.assign(ui.chat, state)
     assert.equal(button()?.props.disabled, true)
-    assert.equal(button()?.props.title, 'Claude is still replying in the Chat; wait for the reply to end')
+    assert.equal(button()?.props.title, 'Claude is still replying in the Chat. Wait for the reply to end')
   }
 })

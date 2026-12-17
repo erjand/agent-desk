@@ -5,6 +5,7 @@ the first failure with the step named. lib/rename.py and lib/remove.py hold the 
 """
 
 import argparse
+import os
 import re
 import sqlite3
 import sys
@@ -42,6 +43,12 @@ def state_paths(repo):
     for path in (fixes.ledger_path(repo), merges.state_path(repo), pushes.state_path(repo)):
         found += [path, path.with_suffix(".lock")]
     return found
+
+
+def slot_parts(files):
+    """What a check slot holds on disk, from `checks.slot_files`, in words, such as `worktree and lock`."""
+    names = [name for name, path in zip(("worktree", "lock", "set-up mark"), files) if os.path.lexists(path)]
+    return " and ".join(names) if len(names) < 3 else f"{names[0]}, {names[1]}, and {names[2]}"
 
 
 def project_tables(db):

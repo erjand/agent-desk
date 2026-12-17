@@ -12,7 +12,8 @@ origin's main into refs/remotes/origin/main, then pushes main if it is still ahe
 never forces. A fetch or push that fails for any reason but a rejection, such as a network or server error while the
 host is down, waits RETRY seconds before the next try, twice as long after each failure up to MAX_WAIT, so an outage
 delays the push and nothing else. Git runs without asking for a password or an ssh passphrase, and each fetch and push
-has a time limit, so a prompt or a hung network can't stall the timer. When origin's main holds commits main lacks, or a
+has a time limit, so a prompt or a hung network can't stall the timer. A push's limit grows with the Git LFS objects its
+pre-push hook uploads, so a large upload isn't cut off partway. When origin's main holds commits main lacks, or a
 hook on origin refuses the push, the tick stops: the board shows the notice until main moves, as when the person merges
 origin's commits into main by hand, since the queue never pulls or rebases. A push that brings a change of VERSION to
 origin from agent-desk's own main checkout publishes the release with scripts/release.py, which tags only a commit
@@ -26,6 +27,7 @@ The state lives in ~/.local/state/agent-desk/pushes/<owner>__<repo>.json.
 """
 
 import fcntl
+import itertools
 import json
 import os
 import subprocess
@@ -45,10 +47,17 @@ MAX_WAIT = 1800
 # How long one push or fetch may take before it counts as failed, as when the network hangs.
 PUSH_SECONDS = 120
 FETCH_SECONDS = 30
+# The slowest upload, in bytes a second, that a push sending Git LFS objects waits for beyond PUSH_SECONDS.
+LFS_RATE = 500_000
 # Ssh that fails at once where it would ask for a passphrase or a host key, and gives up on a host that doesn't answer.
 SSH = "ssh -o BatchMode=yes -o ConnectTimeout=20"
 # What git prints for a push origin refused: its branch moved, or a hook on it declined.
 REJECTED = ("[rejected]", "non-fast-forward", "fetch first", "[remote rejected]")
+# Git's closing line when a ref fails to push, which doesn't say why.
+CLOSING = "error: failed to push some refs"
+# The lines in which Git LFS's pre-push hook says why its upload failed, best first. Under the first, one line names
+# each missing or corrupt object.
+LFS_FAILED = ("Git LFS upload", "batch response:", "hint: Your push was rejected due to")
 BRANCHES = "refs/heads/agent/"
 ORIGIN_MAIN = "refs/remotes/origin/main"
 
@@ -122,12 +131,57 @@ def ahead(checkout):
 
 
 def what_failed(done):
-    """The line that says why a push failed, from its porcelain output or its errors."""
+    """
+    The line that says why a push failed: origin's refusal from the porcelain output, Git LFS's reason when its pre-push
+    hook stopped the push, or git's first error other than its closing one.
+    """
     lines = [line.strip() for line in (done.stdout + "\n" + done.stderr).splitlines() if line.strip()]
     for line in lines:
         if line.startswith("!"):
             return line.split("\t")[-1]
-    return next((line for line in lines if line.startswith(("fatal:", "error:"))), lines[0] if lines else "git failed")
+    for mark in LFS_FAILED:
+        at = next((index for index, line in enumerate(lines) if line.startswith(mark)), None)
+        if at is None:
+            continue
+        if mark != LFS_FAILED[0]:
+            return lines[at].removeprefix("hint: ")
+        objects = list(itertools.takewhile(lambda line: line.startswith("("), lines[at + 1:]))
+        if objects:
+            return f"{lines[at]} {objects[0]}" + (f" and {len(objects) - 1} more" if len(objects) > 1 else "")
+    errors = [line for line in lines if line.startswith(("fatal:", "error:"))]
+    return next((line for line in errors if not line.startswith(CLOSING)), errors[0] if errors else
+                lines[0] if lines else "git failed")
+
+
+def lfs_bytes(checkout, refs):
+    """
+    How many bytes of Git LFS objects the commits of `refs` that origin's refs lack point to, which Git LFS's pre-push
+    hook uploads during the push. Origin may hold some of them already, so the count can run high.
+    """
+    listed = git(checkout, "rev-list", "--objects", "--no-object-names",
+                 "--filter=combine:object:type=blob+blob:limit=1024", *refs, "--not", "--remotes=origin")
+    if listed.returncode != 0 or not listed.stdout.strip():
+        return 0
+    read = subprocess.run(["git", "-C", str(checkout), "cat-file", "--batch"], input=listed.stdout.encode(),
+                          capture_output=True)
+    sizes, out, at = {}, read.stdout, 0
+    # Each object comes as "<sha> <type> <size>" and its content, or as "<sha> missing".
+    while (end := out.find(b"\n", at)) != -1:
+        header = out[at:end].split()
+        at = end + 1
+        if len(header) != 3:
+            continue
+        body, at = out[at:at + int(header[2])], at + int(header[2]) + 1
+        if header[1] == b"blob" and body.startswith(b"version https://git-lfs.github.com/spec/"):
+            fields = dict(line.split(" ", 1) for line in body.decode(errors="replace").splitlines() if " " in line)
+            if fields.get("size", "").isdigit():
+                sizes[fields.get("oid")] = int(fields["size"])
+    return sum(sizes.values())
+
+
+def push_seconds(checkout, refs):
+    """How long a push of `refs` may take: PUSH_SECONDS, and the upload of the Git LFS objects it sends at LFS_RATE."""
+    return PUSH_SECONDS + lfs_bytes(checkout, refs) // LFS_RATE
 
 
 def rejected(done):
@@ -194,7 +248,8 @@ def push_main(checkout, state, now, say):
     if isinstance(held, dict) and held.get("main") == main:
         return "rejected"
     state.pop("rejected", None)
-    done = git(checkout, "push", "--porcelain", "origin", "refs/heads/main:refs/heads/main", timeout=PUSH_SECONDS)
+    done = git(checkout, "push", "--porcelain", "origin", "refs/heads/main:refs/heads/main",
+               timeout=push_seconds(checkout, ["refs/heads/main"]))
     if done.returncode == 0:
         for key in ("failures", "retryAt", "error"):
             state.pop(key, None)
@@ -227,7 +282,7 @@ def agent_branches(checkout):
 def send(checkout, names):
     """Pushes agent branches in one `git push` that never forces, and returns git's result and the ones it failed."""
     done = git(checkout, "push", "--porcelain", "origin", *(f"refs/heads/{name}:refs/heads/{name}" for name in names),
-               timeout=PUSH_SECONDS)
+               timeout=push_seconds(checkout, [f"refs/heads/{name}" for name in names]))
     failed = [name for name in names if any(line.startswith("!") and f"refs/heads/{name}:" in line
                                             for line in done.stdout.splitlines())]
     if done.returncode != 0 and not failed:

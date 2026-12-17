@@ -1,4 +1,4 @@
-"""Says what every Claude process the desk starts bills, and keeps the Anthropic API key it bills on `api`:
+"""Says what the Claude processes the desk starts bill, and keeps the Anthropic API key it bills on `api`:
 
     python3 account.py                       prints both accounts, the subscription's week and the API key's
                                              month, marks the one in use, and says whether a key is set
@@ -132,7 +132,7 @@ def claude(account=None, state=None, path=None):
     return account, settings(path)
 
 
-def week(state):
+def week():
     """The subscription's line: its weekly usage from the last reading lib/usage.py saved, without a fetch."""
     import usage
     data = usage.cached()
@@ -159,7 +159,7 @@ def describe(state=None, path=None, desk=None, now=None):
     state = hold.status() if state is None else state
     chosen = current(state)
     key = read_key(path)
-    lines = [f"{'*' if chosen == 'subscription' else ' '} subscription  {week(state)}",
+    lines = [f"{'*' if chosen == 'subscription' else ' '} subscription  {week()}",
              f"{'*' if chosen == 'api' else ' '} api           {month(state, desk, now)}",
              f"The desk's runs and Chat bill the {chosen} account: {BILLS[chosen]}."]
     if key:

@@ -110,3 +110,13 @@ test('the rows group in runs of one project each, in their order', () => {
   const rows = [{ desk: a, row: 1 }, { desk: a, row: 2 }, { desk: b, row: 3 }, { desk: null, row: 4 }]
   assert.deepEqual(groupsOf(rows).map(group => group.map(one => one.row)), [[1, 2], [3], [4]])
 })
+
+test('the X after the failing count hides the sidebar', () => {
+  ui.server = { desks: [game, tools] }
+  ui.side = 'github'
+  const head = elementsOf(GitHub()).find(one => classOf(one) === 'side-head') as Element
+  const parts = elementsOf(head).filter(one => one.type === 'button' || classOf(one).includes('counter'))
+  assert.deepEqual(parts.map(one => [one.type, one.props.title]), [['span', undefined], ['button', 'Close (g)']])
+  ;(parts[1]!.props.onClick as () => void)()
+  assert.equal(ui.side, null)
+})

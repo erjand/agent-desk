@@ -24,6 +24,7 @@ import merges  # noqa: E402
 import pushes  # noqa: E402
 import run_stall  # noqa: E402
 import store  # noqa: E402
+import store_cli  # noqa: E402
 
 REPO = "org/game"
 # The pane's tests build the board from this file, so a field renamed on either side fails a suite.
@@ -156,7 +157,12 @@ class GoldenTest(BoardCase):
     def test_the_read_carries_the_saved_queue_plan_mode_chores_clock_and_machine(self):
         self.seed()
         read = board.read(self.store, REPO, NOW)
-        self.assertEqual(read["queue"], {"queue": [{"pr": 17, "note": "next to merge"}], "dropped": []})
+        self.assertEqual(read["queue"], {"queue": [{"pr": 17, "note": "next to merge", "state": "waiting",
+                                                    "since": NOW}], "dropped": [],
+                                         "slots": [{"text": "check slot 1: #13 own check, running under 1 min",
+                                                    "late": False},
+                                                   {"text": "check slot 2: free", "late": False}],
+                                         "waiting": [], "moved": None})
         self.assertEqual(read["fixes"], [{"pr": 15, "verdict": "auto-fix on Merge"}])
         self.assertEqual((read["hold"]["state"], read["hold"]["picked"]), ("manual", [f"{REPO}#2"]))
         self.assertEqual((read["chores"], read["at"], read["machine"], read["web"]),
@@ -275,6 +281,46 @@ class ReadTest(BoardCase):
         self.assertEqual(shown[review]["behind"], 2)
         self.assertNotIn("behind", shown[draft])
 
+    def test_a_check_that_ran_out_of_time_says_how_often_in_a_row(self):
+        for number, ends in ((1, ("timed-out", "timed-out")), (2, ("failed", "timed-out")), (3, ("failed", "failed"))):
+            branch = f"agent/issue-{number}"
+            self.store.create(REPO, "review", f"Review {number}", branch=branch, head_sha=f"h{number}")
+            self.store.check_queue(REPO, branch, f"h{number}")
+            for status in ends:
+                [waiting] = self.store.checks(("queued",), REPO, branch)
+                self.store.check_ended(waiting["id"], status, rerun=True)
+        shown = [one["checks"][0].get("timeouts") for one in board.read(self.store, REPO, NOW)["reviews"]]
+        self.assertEqual(shown, [2, None, None])
+
+    def test_a_check_shows_the_attempt_that_failed_a_test_over_the_one_that_ran_out_of_time(self):
+        late, failed = ("timed-out", "still waiting\n"), ("failed", "FAIL [ 3.054s] game::reload a_session_reloads\n")
+        stopped = ("timed-out", failed[1])
+        for number, (ends, shown, timeouts) in enumerate((
+                ((failed, late), 1, None), ((late, failed), 2, None), ((stopped, late), 1, None),
+                ((failed, failed), 2, None), ((late, late), 2, 2)), 1):
+            with self.subTest(ends=ends):
+                branch, head = f"agent/issue-{number}", f"h{number}"
+                review = self.store.create(REPO, "review", f"Review {number}", branch=branch, head_sha=head)
+                self.store.check_queue(REPO, branch, head)
+                for attempt, (status, text) in enumerate(ends, 1):
+                    [waiting] = self.store.checks(("queued",), REPO, branch)
+                    log = self.folder / f"{number}-{attempt}.log"
+                    log.write_text(text)
+                    self.store.check_started(waiting["id"], log)
+                    self.store.check_merges(waiting["id"], "main", f"m{attempt}")
+                    self.store.check_ended(waiting["id"], status, rerun=True)
+                [check] = next(one["checks"] for one in board.read(self.store, REPO, NOW)["reviews"]
+                               if one["number"] == review)
+                self.assertEqual((check["attempt"], check["status"], check["log"], check["baseSha"],
+                                  check.get("timeouts")),
+                                 (shown, ends[shown - 1][0], str(self.folder / f"{number}-{shown}.log"), f"m{shown}",
+                                  timeouts))
+                # Fix reads the same attempt from the review.
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(store_cli.main(["review", "view", str(review), "--json", "checks"]), 0)
+                check.pop("timeouts", None)
+                self.assertEqual(json.loads(out.getvalue()), {"checks": [check]})
+
     def test_the_projects_config_sets_its_slots_over_the_defaults(self):
         checkout = self.folder / "repo"
         checkout.mkdir()
@@ -310,7 +356,7 @@ class ReadTest(BoardCase):
         self.store.check_started(held, "/tmp/1.log")
         self.assertEqual(board.read(self.store, REPO, NOW)["waitingChecks"], [])
         self.assertFalse(self.store.check_waits(held, "slot", "a free check slot"))
-        self.assertTrue(self.store.check_waits(free, "mode", "Resume"))
+        self.assertTrue(self.store.check_waits(free, "mode", "you to press Resume"))
 
     def test_board_json_prints_the_read_and_plain_output_lists_it(self):
         self.store.create(REPO, "issue", "Add a store", labels=["in-progress"])

@@ -8,18 +8,22 @@ import { dirname, join, relative } from 'node:path'
 
 import { answerOf, bodyParts } from './decisions.ts'
 import type { Answer, BodyPart, DecisionSection } from './decisions.ts'
+import { logFailed } from './log.ts'
 import { markdownText, renderMarkdown } from './markdown.ts'
 import { childEnv, HERE, host } from './state.ts'
 import type { Desk } from './state.ts'
-import { storedAnswers, storedAsset, storedChecks, storedComments, storedItem, storedLabels, storedLineComments,
-  storedLinked, storedPosting, storedReview, storePath } from './store.ts'
-import type { PostingIdentity, StoredCheck, StoredComment, StoredItem, StoredLineComment, StoredLinked, StoredReview }
-  from './store.ts'
+import { reviewRuns, storedAnswers, storedAsset, storedChecks, storedComments, storedItem, storedLabels,
+  shownLabels, storedLineComments, storedLinked, storedPosting, storedReview, storePath } from './store.ts'
+import type { PostingIdentity, RunSpan, StoredCheck, StoredComment, StoredItem, StoredLineComment, StoredLinked,
+  StoredReview } from './store.ts'
 
 const STORE_CLI = join(HERE, '..', 'lib', 'store_cli.py')
 
-/** A check on a review: its name, how it stands, such as success, failure, or in_progress, and its log on the page. */
-type Check = { name: string; state: string; url?: string }
+/**
+ * A check on a review: its name, how it stands, such as success, failure, or in_progress, its log on the page, and
+ * which attempt it was when the check got two.
+ */
+type Check = { name: string; state: string; url?: string; attempt?: number }
 
 /**
  * A changed file, with its old path when it moved, and its diff in rows; no rows for a binary file, or for one whose
@@ -32,7 +36,7 @@ type ChangedFile = { path: string; from?: string; status: FileStatus; additions:
   lines?: DiffLine[]; omitted?: true }
 
 /** What the page shows when a review opens: its description and comments as HTML, its files, its checks, and more. */
-export type Preview = {
+type Preview = {
   number: number
   title: string
   /** The address that opens it on the page. */
@@ -64,6 +68,8 @@ export type Preview = {
   /** The commit whose files the diff shows, which a new line comment is made on; null without a diff. */
   tip: string | null
   lineComments: LineComment[]
+  /** The runs that worked on it, oldest first, which the sidebar's Time Worked adds up; none for a person's review. */
+  runs: RunSpan[]
 }
 
 /**
@@ -73,13 +79,13 @@ export type Preview = {
  * it was made on, ending at its own. `sent` says whether a Send to agent carried it, and `run` names the agent run the
  * comment that carried it asked for.
  */
-export type LineComment = Comment & { id: number; path: string; line: number; shown: number | null
+type LineComment = Comment & { id: number; path: string; line: number; shown: number | null
   outdated: boolean; code?: { line: number; text: string }[]; sent: boolean }
 
 /**
  * The store's author and the recorded model of the run that posted as that author.
  */
-export type Person = { login: string; posting?: PostingIdentity }
+export type Person = { login: string; name?: string; posting?: PostingIdentity }
 
 /** A label, with its color as six hex digits. */
 type Label = { name: string; color: string }
@@ -128,7 +134,7 @@ type IssuePreview = {
 type IssueReview = { number: number; title: string; state: string; at: string }
 
 /** What a link's hovercard shows for an issue or a review: its state, title, text, and labels. */
-export type Hovercard = {
+type Hovercard = {
   kind: 'issue' | 'pr'
   number: number
   title: string
@@ -201,6 +207,11 @@ export function personOf(author: string | null): Person {
   return { login: author ?? 'ghost' }
 }
 
+/** The person the server acts as, `you` in the store, with the name they gave the page, if any. */
+export function meOf(name: string | null): Person {
+  return name === null ? personOf('you') : { ...personOf('you'), name }
+}
+
 const LEGACY_SIGNATURE = /(?:^|\n)<sub>Posted by agent-desk\b[^\n]*<\/sub>\s*(?:<!-- agent-desk -->\s*)?$/
 
 function postOf(desk: Desk, post: StoredItem | StoredComment): { author: Person; body: string } {
@@ -215,7 +226,7 @@ function labelsOf(labels: Label[]): Label[] {
 }
 
 function coloredLabels(desk: Desk, number: number): Label[] {
-  return labelsOf(storedLabels(desk.repo, number).map(name => ({ name, color: desk.labels[name] ?? '' })))
+  return labelsOf(shownLabels(desk.repo, number).map(name => ({ name, color: desk.labels[name] ?? '' })))
 }
 
 /**
@@ -367,11 +378,14 @@ export function checkLogPath(repo: string, id: number): string {
   return join(dirname(storePath()), 'checks', repo.replace('/', '__'), `${id}.log`)
 }
 
-/** A branch check as the Checks tab shows it, linked to its log once it has started. */
-function checkOf(desk: Desk, check: StoredCheck): Check {
+/**
+ * A branch check as the Checks tab shows it, linked to its log once it has started, and numbered when it's one of the
+ * two attempts in `all`.
+ */
+function checkOf(desk: Desk, check: StoredCheck, all: StoredCheck[]): Check {
   const url = `/api/check-log?desk=${encodeURIComponent(desk.id)}&check=${check.id}`
   return { name: check.name, state: CHECK_STATES[check.status] ?? check.status,
-    ...(check.status === 'queued' ? {} : { url }) }
+    ...(check.status === 'queued' ? {} : { url }), ...(all.length > 1 ? { attempt: check.attempt } : {}) }
 }
 
 /** A file's unified diff, from its first hunk, in rows. */
@@ -559,6 +573,7 @@ export async function previewOf(desk: Desk, number: number): Promise<Preview | n
   const tip = 'tip' in diff ? diff.tip : null
   const answers = storedAnswers(desk.repo, number)
   const { author, body } = postOf(desk, item)
+  const fixes = storedLinked(desk.repo, number, 'fixes', true)
   return {
     number, title: item.title, url: itemLink(desk, number), state: reviewState(item, review),
     author, at: item.createdAt, head: review.branch, base: review.base,
@@ -566,13 +581,13 @@ export async function previewOf(desk: Desk, number: number): Promise<Preview | n
     additions: files.reduce((sum, file) => sum + file.additions, 0),
     deletions: files.reduce((sum, file) => sum + file.deletions, 0), files,
     ...('noDiff' in diff ? { noDiff: diff.noDiff } : {}), ...('note' in diff && diff.note ? { diffNote: diff.note } : {}),
-    checks: storedChecks(desk.repo, review.branch, review.head).map(check => checkOf(desk, check)),
-    issues: storedLinked(desk.repo, number, 'fixes', true).map(one => ({ number: one.number, title: one.title,
-      url: itemLink(desk, one.number) })),
+    checks: storedChecks(desk.repo, review.branch, review.head).map((check, _, all) => checkOf(desk, check, all)),
+    issues: fixes.map(one => ({ number: one.number, title: one.title, url: itemLink(desk, one.number) })),
     body: markdownOf(desk, body), bodyParts: partsOf(desk, body, 'review-body', 'the description'),
     comments: commentsOf(desk, number, answers.runs), waiting: answers.waiting,
     tip, lineComments: await Promise.all(storedLineComments(desk.repo, number)
       .map(one => lineCommentOf(desk, one, tip, answers.runs))),
+    runs: reviewRuns(desk.repo, number, fixes.map(one => one.number)),
   }
 }
 
@@ -660,9 +675,16 @@ async function lineCommentOf(desk: Desk, one: StoredLineComment, tip: string | n
  */
 export function runStore(desk: Desk, args: string[], text: string): Promise<{ out: string } | { error: string }> {
   return new Promise(resolve => {
-    const child = execFile('python3', ['-B', STORE_CLI, ...args], { cwd: desk.main, env: childEnv(), timeout: 30_000 },
-      (error, stdout, stderr) => resolve(error === null ? { out: stdout } : { error: stderr.trim().split('\n').at(-1)
-        ?.replace(/^agent-desk: /, '').replace(/\.$/, '') || 'the store refused' }))
+    const argv = ['python3', '-B', STORE_CLI, ...args]
+    const started = Date.now()
+    const child = execFile(argv[0] ?? '', argv.slice(1), { cwd: desk.main, env: childEnv(), timeout: 30_000 },
+      (error, stdout, stderr) => {
+        if (error !== null) {
+          logFailed(argv, desk.main, started, error, stderr)
+        }
+        resolve(error === null ? { out: stdout } : { error: stderr.trim().split('\n').at(-1)
+          ?.replace(/^agent-desk: /, '').replace(/\.$/, '') || 'the store refused' })
+      })
     child.stdin?.on('error', () => {})
     child.stdin?.end(text)
   })
@@ -696,10 +718,11 @@ export async function postComment(desk: Desk, number: number, text: string, toAg
   Promise<Comment | Refusal | null> {
   const item = storedItem(desk.repo, number)
   if (toAgent && item?.kind !== 'issue') {
-    return { status: 409, error: `#${number} isn't an issue, so Send to Agent from its comment box starts nothing` }
+    return { status: 409,
+      error: `#${number} isn't an issue, so Send to Agent from its comment box doesn't start anything` }
   }
   if (toAgent && item?.state === 'closed') {
-    return { status: 409, error: `#${number} is closed, so Send to Agent from its comment box starts nothing` }
+    return { status: 409, error: `#${number} is closed, so Send to Agent from its comment box doesn't start anything` }
   }
   if (item === null || !await writeComment(desk, item, toAgent || MENTION.test(text) ? ['--to-agent'] : [], text)) {
     return null
@@ -731,7 +754,7 @@ async function lineCommentProblem(desk: Desk, number: number, path: string, head
     return refused(`#${number} is ${review.mergedSha ? 'merged' : 'closed'}`)
   }
   if (head !== null && !SHA.test(head)) {
-    return { status: 400, error: 'a head names a commit' }
+    return { status: 400, error: 'the head must be a commit' }
   }
   const diff = await diffOf(desk, review)
   if ('noDiff' in diff) {
@@ -742,7 +765,7 @@ async function lineCommentProblem(desk: Desk, number: number, path: string, head
   }
   const base = await commitOf(desk, review.base)
   if (head !== null && (!await within(desk, head, diff.tip) || (base !== null && await within(desk, head, base)))) {
-    return refused(`${head.slice(0, 7)} isn't a commit of #${number}; reload it`)
+    return refused(`${head.slice(0, 7)} isn't a commit of #${number}; reload the review`)
   }
   return null
 }
@@ -785,8 +808,8 @@ function placeText(one: Quoted): string {
   if (one.madeOn === undefined) {
     return at
   }
-  const now = one.now === undefined ? 'a commit git here no longer has'
-    : one.now === null ? 'a line a commit since changed' : `now line ${one.now}`
+  const now = one.now === undefined ? 'which git no longer has'
+    : one.now === null ? 'since changed by a later commit' : `now line ${one.now}`
   return `${at} at ${one.madeOn.slice(0, 7)}, ${now}`
 }
 
@@ -826,7 +849,7 @@ export async function sendToAgent(desk: Desk, number: number, text: string): Pro
     return 'no such review'
   }
   if (!AGENT_BRANCH.test(review.branch)) {
-    return `no agent works ${review.branch}, so nothing was sent; only agent/<slug> branches have one`
+    return `no agent works on ${review.branch}, so the comment wasn't sent. Only agent/<slug> branches have an agent`
   }
   const unsent = unsentOf(desk, number)
   if (unsent.length === 0 && text.trim() === '') {
@@ -909,11 +932,21 @@ export function assetFile(hash: string): { path: string; type: string } | null {
   return within !== '' && !within.startsWith('..') && type ? { path, type } : null
 }
 
-/** The bytes of a file at a commit in the main checkout, or null when git has no such file there. */
+/**
+ * The bytes of a file at a commit in the main checkout, or null when git has no such file there. A failure logs an
+ * entry to the journal, unless git only lacks the ref or the file, which log.ts's `expected` lists.
+ */
 function blobOf(desk: Desk, spec: string): Promise<Buffer | null> {
   return new Promise(resolve => {
-    execFile('git', ['cat-file', 'blob', spec], { cwd: desk.main, env: childEnv(), timeout: 30_000,
-      maxBuffer: 64 * 1_048_576, encoding: 'buffer' }, (error, stdout) => resolve(error ? null : stdout))
+    const argv = ['git', 'cat-file', 'blob', spec]
+    const started = Date.now()
+    execFile(argv[0] ?? '', argv.slice(1), { cwd: desk.main, env: childEnv(), timeout: 30_000,
+      maxBuffer: 64 * 1_048_576, encoding: 'buffer' }, (error, stdout, stderr) => {
+      if (error) {
+        logFailed(argv, desk.main, started, error, stderr)
+      }
+      resolve(error ? null : stdout)
+    })
   })
 }
 

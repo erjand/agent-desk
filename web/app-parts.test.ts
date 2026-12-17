@@ -1,13 +1,15 @@
 // Run with: node --test web/
 import assert from 'node:assert/strict'
-import { afterEach, test } from 'node:test'
+import { afterEach, mock, test } from 'node:test'
 
 import { authorName, Avatar, avatarOf, Chip, chipWidth, hueOf, iconOf, Label, labelNamed, labelOf, LabelPicker,
-  offeredLabels, openPicture, PostingFooter, Reaction, STATE_LABELS, tagsOf, viewedPicture } from './app-parts.js'
-import { ui } from './app-state.js'
+  offeredLabels, onViewerKey, openPicture, PictureArrows, picturesAround, PostingFooter, Reaction, STATE_LABELS,
+  stepped, tagsOf, timeWorked, Toasts, viewedPicture } from './app-parts.js'
+import { toast, toastSent, ui } from './app-state.js'
 
 afterEach(() => {
   ui.server = null
+  ui.toasts = []
 })
 
 test("a chore's card waits for attention whatever its stage", () => {
@@ -153,6 +155,70 @@ test("a click on a picture inside an author's link, or outside any picture, open
   assert.equal(viewedPicture({ ...clickOn(null).event, target: null }), null)
 })
 
+/** A picture's link named `name`, inside the elements `within` gives by the selector that finds each. */
+function pictureLink(name: string, within: Record<string, object> = {}, visible = true) {
+  const picture = { getAttribute: (attribute: string) => ({ src: `/api/asset/${name}`, alt: name })[attribute] ?? null }
+  return { querySelector: () => picture, checkVisibility: () => visible,
+    closest: (selector: string) => within[selector] ?? null }
+}
+
+test("the viewer steps through every picture on the item's tab in page order, without the ones the page hides", () => {
+  const holding = (links: () => object[]) => ({ querySelectorAll: () => links() })
+  const within = { '.gh-main': holding(() => [before, folded, after, close]), '.markdown': holding(() => [after]) }
+  const before = pictureLink('before')
+  const folded = pictureLink('folded', {}, false)
+  const after = pictureLink('after', within)
+  const close = pictureLink('close')
+  assert.deepEqual(picturesAround(after).map(one => one.alt), ['before', 'after', 'close'])
+  assert.deepEqual(picturesAround(after)[2], { link: close, src: '/api/asset/close', alt: 'close' })
+})
+
+test('a picture outside an item\'s page, as in a new issue\'s preview, steps through its own body', () => {
+  const within = { '.markdown': { querySelectorAll: () => [one, two] } }
+  const one = pictureLink('one', within)
+  const two = pictureLink('two', within)
+  assert.deepEqual(picturesAround(one).map(picture => picture.alt), ['one', 'two'])
+})
+
+/** Presses `key` in a viewer at picture `at` of `count`: where it goes, and whether the key and its default stopped. */
+function pressed(key: string, count: number, at: number, modifiers: Record<string, boolean> = {}) {
+  const now = { at, stopped: false, prevented: false }
+  onViewerKey({ key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...modifiers,
+    stopPropagation: () => { now.stopped = true }, preventDefault: () => { now.prevented = true } },
+  (by: number) => { now.at = stepped(count, now.at, by) })
+  return now
+}
+
+test('Right and Left in the viewer go to the next and previous picture, and go around at both ends', () => {
+  assert.equal(pressed('ArrowRight', 3, 0).at, 1)
+  assert.equal(pressed('ArrowRight', 3, 2).at, 0)
+  assert.equal(pressed('ArrowLeft', 3, 2).at, 1)
+  assert.equal(pressed('ArrowLeft', 3, 0).at, 2)
+  assert.equal(pressed('ArrowRight', 1, 0).at, 0)
+  assert.equal(pressed('ArrowLeft', 1, 0).at, 0)
+})
+
+test("no key pressed in the viewer reaches the page, and only a plain Left or Right steps", () => {
+  for (const key of ['ArrowLeft', 'ArrowRight', 'Escape', 'j', 'Enter']) {
+    const { stopped, prevented } = pressed(key, 3, 1)
+    assert.ok(stopped, `${key} stops in the viewer`)
+    // Escape keeps its default, which closes the dialog.
+    assert.equal(prevented, key.startsWith('Arrow'), key)
+  }
+  // Alt+Left goes back in the browser.
+  assert.deepEqual(pressed('ArrowLeft', 3, 1, { altKey: true }), { at: 1, stopped: true, prevented: false })
+})
+
+test("the viewer's arrow buttons name their keys and step back and forward, and a picture alone has none", () => {
+  const steps: number[] = []
+  const arrows = PictureArrows({ count: 3, step: (by: number) => steps.push(by) })
+  const names = arrows.map((one: { props: Record<string, unknown> }) => [one.props.title, one.props['aria-label']])
+  assert.deepEqual(names, [['Previous picture (←)', 'Previous picture (←)'], ['Next picture (→)', 'Next picture (→)']])
+  arrows.forEach((one: { props: { onClick: () => void } }) => one.props.onClick())
+  assert.deepEqual(steps, [-1, 1])
+  assert.equal(PictureArrows({ count: 1, step: () => undefined }), null)
+})
+
 test('a comment the agent picked up shows 👀 naming its run, and any other comment shows no reaction', () => {
   const eyes = Reaction({ run: 157 }).props.children
   assert.equal(eyes.props.children, '👀')
@@ -181,6 +247,22 @@ test("an avatar draws its initial at its size in its login's color, hidden from 
   assert.equal(avatar.props['aria-hidden'], 'true')
   assert.deepEqual(avatar.props.style, { width: '24px', height: '24px', fontSize: '11px' })
   assert.equal(avatar.props.children, 'A')
+})
+
+test("an avatar draws agent-desk's icon for what the desk posts, at its size, hidden from screen readers", () => {
+  const avatar = Avatar({ person: { login: 'desk' }, size: 24 })
+  assert.equal(avatar.props.class, 'avatar avatar-desk')
+  assert.equal(avatar.props['aria-hidden'], 'true')
+  assert.deepEqual(avatar.props.style, { width: 24, height: 24 })
+  assert.ok(JSON.stringify(avatar.props.children).includes('"src":"/favicon.svg"'))
+})
+
+test('your avatar shows the first letter of the name you gave, in your own color, and no one else\'s does', () => {
+  const mine = Avatar({ person: { login: 'you', name: 'robin' } })
+  assert.equal(mine.props.children, 'R')
+  assert.equal(mine.props.class, `avatar avatar-${avatarOf('you').hue}`)
+  assert.equal(Avatar({ person: { login: 'you' } }).props.children, 'Y')
+  assert.equal(Avatar({ person: { login: 'agent', name: 'Zed' } }).props.children, 'A')
 })
 
 test('a label picker offers the project\'s labels, picked and typed ones too, and never Agent-Ready', () => {
@@ -242,3 +324,59 @@ test('a label picker draws each offered label in its color, pressed when picked,
   const [box] = picked(empty, one => one.type === 'input')
   assert.deepEqual([box?.props.value, box?.props.disabled], ['new', true])
 })
+
+/** A run from `start` to `end`, minutes past 9:00 on one day, or still working without `end`. */
+function span(start: number, end?: number) {
+  const at = (minutes: number) => new Date(Date.UTC(2026, 11, 1, 9, minutes)).toISOString()
+  return { startedAt: at(start), endedAt: end === undefined ? null : at(end) }
+}
+
+test('time worked adds up each run\'s start to its end, and names how many runs', () => {
+  assert.equal(timeWorked([span(0, 40), span(60, 72), span(100, 120)]), '1h 12m over 3 runs')
+  assert.equal(timeWorked([span(0, 42)]), '42m')
+  assert.equal(timeWorked([span(0, 180), span(200, 205)]), '3h 5m over 2 runs')
+})
+
+test('a run still working counts up to now', () => {
+  const now = Date.UTC(2026, 11, 1, 10, 30)
+  assert.equal(timeWorked([span(0, 40), span(60)], now), '1h 10m over 2 runs')
+  assert.equal(timeWorked([span(0, 40), span(60)], now + 5 * 60_000), '1h 15m over 2 runs')
+})
+
+test('time worked reads <1m under a minute, minutes under an hour, and hours and minutes from there', () => {
+  const at = (seconds: number) => ({ startedAt: '2026-12-01T09:00:00Z',
+    endedAt: new Date(Date.UTC(2026, 11, 1, 9, 0, seconds)).toISOString() })
+  assert.equal(timeWorked([at(0)]), '<1m')
+  assert.equal(timeWorked([at(59)]), '<1m')
+  assert.equal(timeWorked([at(60)]), '1m')
+  assert.equal(timeWorked([at(3_599)]), '59m')
+  assert.equal(timeWorked([at(3_600)]), '1h 0m')
+  assert.equal(timeWorked([at(4_320)]), '1h 12m')
+})
+
+test('a review with no recorded runs shows no time worked', () => {
+  assert.equal(timeWorked([]), null)
+  assert.equal(timeWorked(undefined), null)
+})
+
+test('a toast carries its tone as a class, a notice by default, and one the server sends without a tone is a notice',
+  () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      toast('Yard: created #812.', 'success')
+      toast('The agent-desk server isn\'t answering.', 'error')
+      toast('Copied: claude --resume 1')
+      toastSent({ text: 'Game: Couldn\'t close #80.', tone: 'error' })
+      toastSent({ text: 'Game: #12 needs you.' })
+      const shown = Toasts().props.children
+      assert.deepEqual(shown.map(one => [one.props.class, one.props.children]), [
+        ['toast success', 'Yard: created #812.'],
+        ['toast error', 'The agent-desk server isn\'t answering.'],
+        ['toast info', 'Copied: claude --resume 1'],
+        ['toast error', 'Game: Couldn\'t close #80.'],
+        ['toast info', 'Game: #12 needs you.'],
+      ])
+    } finally {
+      mock.timers.reset()
+    }
+  })

@@ -83,7 +83,7 @@ def resolves(skill, checkout, home=None):
 
 
 def warning(skill):
-    return (f"Warning: Claude Code finds no skill named {skill}, so the {skill} chore fails each run. Install it or "
+    return (f"Warning: Claude Code finds no skill named {skill}, so the {skill} chore fails. Install it or "
             "take it out of chores.every; docs/reference.md's Chores section says where chore skills come from.")
 
 

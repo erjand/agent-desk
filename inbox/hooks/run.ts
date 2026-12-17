@@ -9,14 +9,14 @@ export const DESK = '${AGENT_DESK_HOME:+$AGENT_DESK_HOME/bin/}agent-desk'
 // What the pane says when it can't find that command. A plugin installed from a marketplace holds only the pane and
 // skills, so the command, lib/, and the web page come from a clone.
 export const NO_DESK = "The agent-desk command isn't on PATH. Clone https://github.com/erjand/agent-desk and run "
-  + './install.sh in the clone; README.md\'s Install section says more.'
+  + './install.sh in the clone. See the Install section of README.md.'
 // The checkout that command runs, for bash inside double quotes, which holds the lib/ scripts below.
 const ROOT = '${AGENT_DESK_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v agent-desk)")")")}'
 // lib/hold.py, which says which new runs start on this machine: in Manual, only those Start picked here.
 export const HOLD = `"${ROOT}/lib/hold.py"`
 // lib/dispatch.py, which starts runs as systemd units on this machine and lists the ones that wait or work.
 export const DISPATCH = `"${ROOT}/lib/dispatch.py"`
-// lib/failures.py, which prints the lines of a check's log that say what failed.
+// lib/failures.py, which prints the lines of a check's log that say what failed, or the one a row quotes.
 export const FAILURES = `"${ROOT}/lib/failures.py"`
 
 /** Whether the agent-desk command runs here, from PATH or from $AGENT_DESK_HOME. */

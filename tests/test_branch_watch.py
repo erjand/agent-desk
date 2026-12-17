@@ -1,23 +1,18 @@
 """Tests for agent-desk/lib/branch_watch.py, which records each move of a project's agent/* heads and checks the newest
-head, and for lib/checks.py's run of one check in its unit."""
+head. tests/test_checks.py tests lib/checks.py's run of one check in its unit."""
 
-import json
-import os
 import sys
-import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import branch_watch  # noqa: E402
 import checks  # noqa: E402
-import merges  # noqa: E402
+import landing  # noqa: E402
 import run_units  # noqa: E402
 from dispatch_case import REPO, GitCase  # noqa: E402
-from test_worktree import fake_cp  # noqa: E402
 
 
 class WatchTest(GitCase):
@@ -41,6 +36,7 @@ class WatchTest(GitCase):
         properties = self.systemd.properties()
         for setting in ("Nice=10", "CPUWeight=20", "IOWeight=20", "RuntimeMaxSec=15min"):
             self.assertIn(setting, properties)
+        self.assertFalse(any(p.startswith("CPUQuota=") for p in properties))
         self.assertIn('checks.py" "stopped"', next(p for p in properties if p.startswith("ExecStopPost=")))
         args = self.systemd.started[0]
         self.assertEqual(args[args.index("--slice") + 1], "agentdesk.slice")
@@ -55,6 +51,38 @@ class WatchTest(GitCase):
         self.settle()
         self.assertEqual(len(self.store.checks(("running",))), 1)
         self.assertIn("RuntimeMaxSec=30min", self.systemd.properties())
+
+    def test_a_check_uses_at_most_the_projects_check_cpus(self):
+        self.configure({"test": "just test", "checkCPUs": 16})
+        self.commit("agent/issue-5", "b.txt", "work\n")
+        self.settle()
+        self.assertEqual(len(self.store.checks(("running",))), 1)
+        self.assertIn("CPUQuota=1600%", self.systemd.properties())
+
+    def test_a_check_has_no_cpu_quota_without_a_whole_number_of_check_cpus_above_0(self):
+        for cpus in (0, -4, 2.5, "16", True, None):
+            self.assertIsNone(checks.check_cpus({"checkCPUs": cpus}))
+        self.assertIsNone(checks.check_cpus({}))
+        self.assertEqual(checks.check_cpus({"checkCPUs": 12}), 12)
+
+    def test_a_check_takes_the_projects_check_memory_gb_as_its_memory_ceiling(self):
+        self.configure({"test": "just test", "checkMemoryGB": 16})
+        self.commit("agent/issue-5", "b.txt", "work\n")
+        self.settle()
+        self.assertEqual(len(self.store.checks(("running",))), 1)
+        properties = self.systemd.properties()
+        self.assertIn("MemoryHigh=16G", properties)
+        self.assertEqual(len([p for p in properties if p.startswith("MemoryHigh=")]), 1)
+
+    def test_a_check_keeps_an_agent_runs_memory_ceiling_without_a_whole_number_of_check_memory_gb_above_0(self):
+        agent = checks.memory.default_gb("agentMemoryHigh")
+        for gb in (0, -4, 2.5, "16", True, None):
+            self.assertEqual(checks.check_memory_gb({"checkMemoryGB": gb}), agent)
+        self.assertEqual(checks.check_memory_gb({}), agent)
+        self.assertEqual(checks.check_memory_gb({"checkMemoryGB": 20}), 20)
+        self.commit("agent/issue-5", "b.txt", "work\n")
+        self.settle()
+        self.assertIn(f"MemoryHigh={agent}G", self.systemd.properties())
 
     def test_a_check_keeps_15_minutes_when_test_minutes_isnt_a_whole_number_above_0(self):
         for minutes in (0, -5, 2.5, "30", True, None):
@@ -72,6 +100,37 @@ class WatchTest(GitCase):
         self.wait(1)
         [check] = self.store.checks(("running",))
         self.assertEqual(check["head_sha"], head)
+
+    def test_a_head_whose_run_works_past_the_settle_time_waits_for_the_run_to_end(self):
+        # A run that commits, then renders and tests for minutes before it opens its review, gets no check beside its
+        # own tests.
+        run = self.request("agent", "5")
+        self.dispatcher.tick()
+        head = self.commit("agent/issue-5", "b.txt", "work\n")
+        self.wait(1)
+        self.wait(branch_watch.SETTLE_SECONDS * 10)
+        self.assertEqual(self.store.checks(("queued", "running")), [])
+        self.end(run)
+        self.wait(1)
+        [check] = self.store.checks(("running",))
+        self.assertEqual(check["head_sha"], head)
+
+    def test_a_check_starts_in_its_own_slot_while_a_branch_mode_run_holds_the_checkout(self):
+        self.configure({"test": "just test", "worktree": {"mode": "branch"}})
+        run = self.request("agent", "5")
+        self.dispatcher.tick()
+        head = self.commit("agent/issue-6", "b.txt", "work\n")
+        self.settle()
+        [check] = self.store.checks(("running",))
+        self.assertEqual((check["branch"], check["head_sha"]), ("agent/issue-6", head))
+        self.assertEqual(self.status(run), "running")
+        # A chore asked for meanwhile waits for the agent run, and the check doesn't hold it back.
+        chore = self.request("chore", "audit")
+        self.dispatcher.tick()
+        self.assertEqual(self.waits(chore)[0], "slot")
+        self.end(run)
+        self.dispatcher.tick()
+        self.assertEqual(self.status(chore), "running")
 
     def test_a_discussion_of_the_issue_works_no_branch_so_its_head_settles_as_usual(self):
         self.request("agent", "idea-5")
@@ -141,7 +200,7 @@ class WatchTest(GitCase):
         self.commit("agent/issue-6", "b.txt", "six\n")
         self.settle()
         waits = lambda: [(check["wait_gate"], check["wait_reason"]) for check in self.store.checks(("queued",))]
-        self.assertEqual(waits(), [("mode", "Resume")] * 2)
+        self.assertEqual(waits(), [("mode", "you to press Resume")] * 2)
         self.hold = {"state": "running", "picked": []}
         self.wait(1)
         [first] = self.store.checks(("running",))
@@ -173,7 +232,8 @@ class WatchTest(GitCase):
         self.request("agent", "5")
         self.dispatcher.tick()
         self.hold = {"state": "running", "picked": [], "projects": {REPO: "held"}}
-        self.commit("agent/issue-5", "b.txt", "five\n")
+        # The working run asks for its check, as `review checks --watch` does; its push alone waits for the run.
+        self.store.check_ask(REPO, "agent/issue-5", self.commit("agent/issue-5", "b.txt", "five\n"))
         self.commit("agent/issue-6", "b.txt", "six\n")
         self.settle()
         self.assertEqual(self.checked("running"), ["agent/issue-5"])
@@ -181,6 +241,24 @@ class WatchTest(GitCase):
         self.hold = {"state": "running", "picked": []}
         self.wait(1)
         self.assertEqual(self.checked("running"), ["agent/issue-5", "agent/issue-6"])
+
+    def test_checks_wait_while_the_main_checkout_syncs_and_after_its_sync_failed(self):
+        self.commit("agent/issue-5", "b.txt", "five\n")
+        claim = landing.claim_sync(self.checkout)
+        try:
+            self.settle()
+            [waiting] = self.store.checks(("queued",))
+            self.assertEqual((waiting["wait_gate"], waiting["wait_reason"]),
+                             ("sync", "main checkout sync"))
+            landing.note_sync(self.checkout, {"state": "failed", "command": "just build", "at": 1, "code": 2})
+        finally:
+            claim.close()
+        self.wait(1)
+        [waiting] = self.store.checks(("queued",))
+        self.assertEqual(waiting["wait_reason"], "the failed main checkout sync")
+        landing.note_sync(self.checkout, None)
+        self.wait(1)
+        self.assertEqual(self.checked("running"), ["agent/issue-5"])
 
     def test_a_held_project_starts_the_check_of_a_working_fix_run_within_its_check_slots(self):
         self.configure({"test": "just test", "slots": {"check": 1}})
@@ -191,7 +269,9 @@ class WatchTest(GitCase):
         self.assertEqual(len(self.dispatcher.running), 2)
         self.hold = {"state": "held", "picked": []}
         for branch in ("agent/issue-5", "agent/issue-6", "agent/issue-7"):
-            self.commit(branch, "b.txt", f"{branch}\n")
+            head = self.commit(branch, "b.txt", f"{branch}\n")
+            if branch != "agent/issue-6":
+                self.store.check_ask(REPO, branch, head)
         self.settle()
         [first] = self.store.checks(("running",))
         self.assertIn(first["branch"], ("agent/issue-5", "agent/issue-7"))
@@ -289,6 +369,59 @@ class WatchTest(GitCase):
         self.assertEqual(checks.merges_with(self.checkout, head, main), "CONFLICTING")
         self.wait(1)
         self.assertEqual(self.store.item(REPO, review, "review")["mergeable"], "CONFLICTING")
+
+
+class DraftTest(GitCase):
+    """A draft's pushes, which get a check only when its agent asks, until the review is ready."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure({"test": "just test"})
+        self.review = self.store.create(REPO, "review", "Five", branch="agent/issue-5", draft=True)
+
+    def test_a_drafts_push_gets_no_check_when_it_settles_or_its_run_ends(self):
+        run = self.request("agent", "5")
+        self.dispatcher.tick()
+        self.commit("agent/issue-5", "b.txt", "work\n")
+        self.settle()
+        self.end(run)
+        self.settle()
+        self.assertEqual(self.store.checks(("queued", "running")), [])
+        # A branch without a review still gets its check.
+        self.commit("agent/issue-6", "c.txt", "six\n")
+        self.settle()
+        self.assertEqual([row["branch"] for row in self.store.checks(("running",))], ["agent/issue-6"])
+
+    def test_an_asked_for_check_of_a_drafts_head_starts_and_a_newer_push_supersedes_it(self):
+        head = self.commit("agent/issue-5", "b.txt", "work\n")
+        self.wait(1)
+        check = self.store.check_ask(REPO, "agent/issue-5", head)
+        self.assertIsNone(self.store.check_ask(REPO, "agent/issue-5", head))
+        self.wait(1)
+        self.assertEqual(self.store.check(check)["status"], "running")
+        asked = [event["payload"] for event in self.store.events_since(0) if event["type"] == "check-queued"]
+        self.assertEqual(asked[-1]["asked"], True)
+        self.commit("agent/issue-5", "b.txt", "more\n")
+        self.settle()
+        self.assertEqual(self.store.check(check)["status"], "superseded")
+        self.assertEqual(self.store.checks(("queued", "running")), [])
+
+    def test_a_draft_that_becomes_ready_gets_a_check_of_its_unchecked_head(self):
+        head = self.commit("agent/issue-5", "b.txt", "work\n")
+        self.settle()
+        self.assertEqual(self.store.checks(("queued", "running")), [])
+        self.store.review_update(REPO, self.review, draft=False)
+        self.wait(1)
+        [check] = self.store.checks(("running",))
+        self.assertEqual(check["head_sha"], head)
+        # Ready, the review checks each push once it settles, and a checked head isn't checked again.
+        self.store.check_ended(check["id"], "passed")
+        self.systemd.live.discard(checks.unit_name(REPO, check["id"]))
+        newer = self.commit("agent/issue-5", "b.txt", "more\n")
+        self.wait(1)
+        self.assertEqual(self.store.checks(("queued", "running")), [])
+        self.settle()
+        self.assertEqual([row["head_sha"] for row in self.store.checks(("queued", "running"))], [newer])
 
 
 class RecheckTest(GitCase):
@@ -401,211 +534,6 @@ class RecheckTest(GitCase):
         self.finish(running["id"], self.git("rev-parse", "main"))
         self.wait(1)
         self.assertEqual([row["id"] for row in self.store.checks(("running",))], [recheck["id"]])
-
-
-class CheckRunTest(GitCase):
-    """lib/checks.py's run of one check in its unit."""
-
-    def queue(self, head, branch="agent/issue-5"):
-        check = self.store.check_queue(REPO, branch, head)
-        self.store.check_started(check, checks.log_path(REPO, check))
-        return check
-
-    def run_check(self, check):
-        with mock.patch("sys.stdout"):
-            checks.run_main(self.store, check, str(self.checkout))
-        return self.store.check(check)
-
-    def log(self, check):
-        return checks.log_path(REPO, check).read_text()
-
-    def worktrees(self):
-        return self.git("worktree", "list").count("\n") + 1
-
-    def test_a_check_tests_the_head_merged_with_main_with_the_seeds_and_setup(self):
-        (self.checkout / "cache").mkdir()
-        (self.checkout / "cache" / "seed.txt").write_text("seeded\n")
-        self.configure({"test": "grep -q main a.txt && grep -q work b.txt && test -f cache/seed.txt && test -f built",
-                        "worktree": {"seeds": ["cache", "missing"], "setup": "touch built"}})
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        self.commit("main", "a.txt", "main\n")
-        check = self.queue(head)
-        row = self.run_check(check)
-        self.assertEqual((row["status"], row["name"]), ("passed", "test"), self.log(check))
-        self.assertIsNotNone(row["ended_at"])
-        self.assertIn("== Test: grep", self.log(check))
-        self.assertFalse(checks.work_path(REPO, check).exists())
-        self.assertEqual(self.worktrees(), 1)
-        self.assertEqual(self.store.checks(("queued",)), [])
-
-    def test_a_seed_copy_that_meets_a_vanished_file_copies_again_and_a_copy_that_keeps_meeting_one_fails_setup(self):
-        (self.checkout / "target").mkdir()
-        (self.checkout / "target" / "app").write_text("built\n")
-        self.configure({"test": "test -f target/app && test -f built", "worktree": {"seeds": ["target"],
-                                                                                    "setup": "touch built"}})
-        fakes = self.folder / "fakes"
-        fakes.mkdir()
-        path = {"PATH": f"{fakes}:{os.environ['PATH']}"}
-        for failures, outcome in ((1, ("passed", "test")), (3, ("failed", "setup"))):
-            calls = fake_cp(fakes, failures)
-            calls.unlink(missing_ok=True)
-            check = self.queue(self.commit("agent/issue-5", "b.txt", f"{failures}\n"))
-            with mock.patch.dict(os.environ, path):
-                row = self.run_check(check)
-            self.assertEqual((row["status"], row["name"]), outcome, self.log(check))
-            self.assertEqual(len(calls.read_text().splitlines()), min(failures + 1, 3))
-            self.assertIn("Pass 1 of 3 met files gone from", self.log(check))
-            self.assertFalse(checks.work_path(REPO, check).exists())
-
-    def test_a_merge_conflict_fails_the_check_as_merge_without_testing_or_a_rerun(self):
-        self.configure({"test": "touch $HOME/tested"})
-        head = self.commit("agent/issue-5", "a.txt", "branch\n")
-        self.commit("main", "a.txt", "main\n")
-        check = self.queue(head)
-        with mock.patch.dict(os.environ, {"HOME": str(self.folder)}):
-            row = self.run_check(check)
-        self.assertEqual((row["status"], row["name"]), ("failed", "merge"))
-        self.assertIn("CONFLICT", self.log(check))
-        self.assertFalse((self.folder / "tested").exists())
-        self.assertEqual(self.store.checks(("queued",)), [])
-        self.assertEqual(self.worktrees(), 1)
-
-    def test_a_check_of_a_review_on_another_base_merges_that_base_from_origin_when_it_has_no_local_branch(self):
-        self.configure({"test": "test -f desk.txt && test -f b.txt && test ! -f main.txt"})
-        self.commit("local-desk", "desk.txt", "desk\n")
-        self.git("branch", "agent/issue-5", "local-desk")
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        self.commit("main", "main.txt", "main\n")
-        # The main checkout knows local-desk only as origin's, as agent-desk's own checkout does.
-        self.git("update-ref", "refs/remotes/origin/local-desk", "local-desk")
-        self.git("branch", "-q", "-D", "local-desk")
-        self.store.create(REPO, "review", "Five", branch="agent/issue-5", base="local-desk")
-        check = self.queue(head)
-        row = self.run_check(check)
-        self.assertEqual((row["status"], row["name"]), ("passed", "test"), self.log(check))
-        desk = self.git("rev-parse", "origin/local-desk")
-        self.assertTrue(self.log(check).startswith(f"Check {check} of agent/issue-5 at {head} merged with local-desk at"
-                                                   f" {desk}, attempt 1."))
-        self.assertEqual((row["base"], row["base_sha"], row["recheck"]), ("local-desk", desk, 0))
-        self.assertIn("== Merge local-desk\n", self.log(check))
-
-    def test_a_re_check_merges_the_commit_of_its_base_it_names_and_records_nothing_newer(self):
-        self.configure({"test": "test -f c.txt && test ! -f d.txt"})
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        named = self.commit("main", "c.txt", "main\n")
-        self.commit("main", "d.txt", "main\n")
-        check = self.store.check_queue(REPO, "agent/issue-5", head, "main", named, recheck=True)
-        self.store.check_started(check, checks.log_path(REPO, check))
-        row = self.run_check(check)
-        self.assertEqual((row["status"], row["base_sha"]), ("passed", named), self.log(check))
-        self.assertTrue(self.log(check).startswith(
-            f"Check {check} of agent/issue-5 at {head} merged with main at {named}, attempt 1, a re-check after the"
-            " base moved."))
-
-    def test_a_branch_without_an_open_review_merges_main(self):
-        self.configure({"test": "test -f main.txt"})
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        self.commit("local-desk", "desk.txt", "desk\n")
-        self.commit("main", "main.txt", "main\n")
-        closed = self.store.create(REPO, "review", "Five", branch="agent/issue-5", base="local-desk")
-        self.store.set_state(REPO, closed, "closed")
-        check = self.queue(head)
-        self.assertEqual(self.run_check(check)["status"], "passed", self.log(check))
-        self.assertIn("== Merge main\n", self.log(check))
-
-    def test_a_merge_queue_branch_merges_the_base_of_the_batch_that_made_it(self):
-        with mock.patch.object(merges, "STATE", self.folder / "merges"):
-            self.assertEqual(checks.base_of(self.store, REPO, "merge-queue/1"), "main")
-            path = merges.state_path(REPO)
-            path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({"queue": [], "batch": {"branch": "merge-queue/1", "base": "local-desk"}}))
-            self.assertEqual(checks.base_of(self.store, REPO, "merge-queue/1"), "local-desk")
-            self.assertEqual(checks.base_of(self.store, REPO, "merge-queue/2"), "main")
-
-    def test_a_failed_check_runs_again_once_before_it_counts_as_failed(self):
-        self.configure({"test": "echo 'FAILED test_widget' && exit 1"})
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        first = self.queue(head)
-        self.assertEqual(self.run_check(first)["status"], "failed")
-        [second] = self.store.checks(("queued",))
-        self.assertEqual((second["head_sha"], second["attempt"], second["name"]), (head, 2, "test"))
-        self.store.check_started(second["id"], checks.log_path(REPO, second["id"]))
-        self.assertEqual(self.run_check(second["id"])["status"], "failed")
-        self.assertEqual(self.store.checks(("queued",)), [])
-        ended = [event["payload"] for event in self.store.events_since(0) if event["type"] == "check-ended"]
-        self.assertEqual([(one["status"], one["attempt"]) for one in ended], [("failed", 1), ("failed", 2)])
-
-    def test_a_timed_out_check_is_recorded_by_its_exit_handler_and_its_worktree_removed(self):
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        check = self.queue(head)
-        work = checks.work_path(REPO, check)
-        self.git("worktree", "add", "-q", "--detach", str(work), head)
-        checks.stopped(self.store, check, str(self.checkout), {"SERVICE_RESULT": "timeout", "EXIT_CODE": "killed"})
-        self.assertEqual(self.store.check(check)["status"], "timed-out")
-        self.assertEqual([row["attempt"] for row in self.store.checks(("queued",))], [2])
-        self.assertFalse(work.exists())
-        self.assertEqual(self.worktrees(), 1)
-
-    def test_a_check_runs_the_teardown_in_its_worktree_before_removing_it(self):
-        torn = self.folder / "torn"
-        self.configure({"test": "true", "worktree": {"setup": "touch built", "teardown": f"ls >{torn}; touch left"}})
-        check = self.queue(self.commit("agent/issue-5", "b.txt", "work\n"))
-        row = self.run_check(check)
-        self.assertEqual(row["status"], "passed", self.log(check))
-        self.assertEqual(torn.read_text().split(), ["a.txt", "b.txt", "built"])
-        self.assertIn("== Tear down: ls", self.log(check))
-        self.assertFalse(checks.work_path(REPO, check).exists())
-        self.assertEqual(self.worktrees(), 1)
-
-    def test_a_failed_teardown_is_logged_and_the_worktree_still_goes(self):
-        self.configure({"test": "true", "worktree": {"teardown": "echo no database; exit 4"}})
-        check = self.queue(self.commit("agent/issue-5", "b.txt", "work\n"))
-        self.assertEqual(self.run_check(check)["status"], "passed", self.log(check))
-        self.assertIn("no database\nThe worktree teardown failed with status 4.\n", self.log(check))
-        self.assertFalse(checks.work_path(REPO, check).exists())
-        self.assertEqual(self.worktrees(), 1)
-
-    def test_a_teardown_past_its_limit_is_stopped_with_what_it_started(self):
-        work = self.folder / "work"
-        work.mkdir()
-        self.configure({"worktree": {"teardown": f"sleep 30 & echo $! >{self.folder}/child; wait"}})
-        log = self.folder / "teardown.log"
-        with mock.patch.object(checks, "TEARDOWN_SECONDS", 0.5), open(log, "w") as out:
-            checks.teardown(self.checkout, work, out)
-        self.assertIn("The worktree teardown ran past 0.5s and was stopped.", log.read_text())
-        # The killed sleep may stay a zombie for a moment, until the process that adopts it reaps it.
-        stat = Path(f"/proc/{int((self.folder / 'child').read_text())}/stat")
-        for _ in range(50):
-            try:
-                if stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                    break
-            except FileNotFoundError:
-                break
-            time.sleep(0.1)
-        else:
-            self.fail("the teardown's sleep outlived its limit")
-
-    def test_a_project_without_a_teardown_runs_none(self):
-        self.configure({"test": "true"})
-        check = self.queue(self.commit("agent/issue-5", "b.txt", "work\n"))
-        self.assertEqual(self.run_check(check)["status"], "passed", self.log(check))
-        self.assertNotIn("Tear down", self.log(check))
-
-    def test_the_exit_handler_runs_the_teardown_into_the_checks_log(self):
-        self.configure({"worktree": {"teardown": "echo torn down"}})
-        head = self.commit("agent/issue-5", "b.txt", "work\n")
-        check = self.queue(head)
-        work = checks.work_path(REPO, check)
-        self.git("worktree", "add", "-q", "--detach", str(work), head)
-        checks.stopped(self.store, check, str(self.checkout), {"SERVICE_RESULT": "timeout", "EXIT_CODE": "killed"})
-        self.assertIn("== Tear down: echo torn down\ntorn down\n", self.log(check))
-        self.assertFalse(work.exists())
-
-    def test_the_exit_handler_leaves_a_recorded_end_alone(self):
-        check = self.queue(self.commit("agent/issue-5", "b.txt", "work\n"))
-        self.store.branch_moved(REPO, "agent/issue-5", None, "x")
-        checks.stopped(self.store, check, str(self.checkout), {"SERVICE_RESULT": "success", "EXIT_CODE": "killed"})
-        self.assertEqual(self.store.check(check)["status"], "superseded")
 
 
 if __name__ == "__main__":

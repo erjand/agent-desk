@@ -44,6 +44,18 @@ class RepeatTest(unittest.TestCase):
             with chore_repeat.queues(path) as data:
                 self.assertEqual(data, {REPO: {"audit": "forever"}})
 
+    def test_drop_ends_one_chores_queue_and_leaves_the_rest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "chore-repeat.json"
+            with chore_repeat.queues(path) as data:
+                chore_repeat.set_times(data, REPO, "audit", "forever")
+                chore_repeat.set_times(data, REPO, "refactor", "3")
+            chore_repeat.drop(REPO, "audit", path)
+            chore_repeat.drop(REPO, "audit", path)
+            chore_repeat.drop("org/other", "refactor", path)
+            with chore_repeat.queues(path) as data:
+                self.assertEqual(data, {REPO: {"refactor": 2}})
+
 
 if __name__ == "__main__":
     unittest.main()

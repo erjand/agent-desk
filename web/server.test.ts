@@ -16,7 +16,8 @@ import type { Board, Row, RowAction } from '../inbox/types'
 import { DESK } from '../inbox/hooks/run.ts'
 import { CONFIRMS, FORWARD, KEYS, LABELS } from './app-state.js'
 import { act } from './card-actions.ts'
-import { codexLogFolder, splitBeats } from './agent-log.ts'
+import { JOURNAL_HINT } from './log.ts'
+import { agentLogOf, choreLogOf, codexLogFolder, splitBeats } from './agent-log.ts'
 import { transcriptFolder } from './chat.ts'
 import { catchUp, gpuGauges, handle, loop, parseProjects, servedProjects, STATIC }
   from './server.ts'
@@ -179,6 +180,140 @@ test('an issue\'s Agent Log puts the session\'s beats among its lines by time, a
       process.env.CLAUDE_CONFIG_DIR = signIn
     }
   }
+})
+
+test('an issue\'s Agent Log reads the session its notes name in a pooled worktree, not another issue\'s there', async t => {
+  const signIn = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'agent-desk-claude-'))
+  const home = mkdtempSync(join(tmpdir(), 'agent-desk-log-'))
+  t.after(() => {
+    useStore(storePath())
+    rmSync(home, { recursive: true, force: true })
+    rmSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true, force: true })
+    if (signIn === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = signIn
+    }
+  })
+  const main = join(home, 'yard')
+  const pooled = `${main}-agent-1`
+  const mine = '22e614cb-01aa-42f9-b080-35e44d2caf59'
+  const theirs = '33e614cb-01aa-42f9-b080-35e44d2caf59'
+  const folder = transcriptFolder(pooled)
+  mkdirSync(folder, { recursive: true })
+  const call = (command: string) => JSON.stringify({ type: 'assistant', timestamp: '2026-12-08T15:00:00Z',
+    message: { content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } })
+  writeFileSync(join(folder, `${mine}.jsonl`), `${call('just test')}\n`)
+  writeFileSync(join(folder, `${theirs}.jsonl`), `${call('git status')}\n`)
+  utimesSync(join(folder, `${mine}.jsonl`), 1, 1)
+  const started = (issue: number, session: string) => `store.comment("me/yard", ${issue}, ${JSON.stringify(
+    `An agent started on \`agent/issue-${issue}\`. To take over, run \`claude --resume ${session}\` in \`${pooled}\`.`)})`
+  useStore(storeFixture(['store.create("me/yard", "issue", "Mine")', 'store.create("me/yard", "issue", "Theirs")',
+    started(1, mine), started(2, theirs)].join('\n')))
+  const desk = { id: 'yard', repo: 'me/yard', owner: 'me', title: 'Yard', main } as Desk
+  const log = await agentLogOf(desk, 1)
+  assert.deepEqual([log?.session, log?.worktree, log?.sessions], [mine, pooled, 1])
+  assert.match(log?.lines[0] ?? '', /→ Bash: just test$/)
+  assert.equal((await agentLogOf(desk, 2))?.session, theirs)
+})
+
+test('an issue\'s Agent Log reads a feedback run in a pooled worktree from the note on the issue\'s review',
+  async t => {
+  const signIn = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'agent-desk-claude-'))
+  const home = mkdtempSync(join(tmpdir(), 'agent-desk-log-'))
+  t.after(() => {
+    useStore(storePath())
+    rmSync(home, { recursive: true, force: true })
+    rmSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true, force: true })
+    if (signIn === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = signIn
+    }
+  })
+  const main = join(home, 'yard')
+  const pooled = `${main}-agent-1`
+  const first = '44e614cb-01aa-42f9-b080-35e44d2caf59'
+  const feedback = '55e614cb-01aa-42f9-b080-35e44d2caf59'
+  const folder = transcriptFolder(pooled)
+  mkdirSync(folder, { recursive: true })
+  const call = (command: string) => JSON.stringify({ type: 'assistant', timestamp: '2026-12-09T15:00:00Z',
+    message: { content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } })
+  writeFileSync(join(folder, `${first}.jsonl`), `${call('git commit')}\n`)
+  writeFileSync(join(folder, `${feedback}.jsonl`), `${call('just test')}\n`)
+  utimesSync(join(folder, `${first}.jsonl`), 1, 1)
+  utimesSync(join(folder, `${feedback}.jsonl`), 2, 2)
+  // The first run's takeover note is on issue 1. The feedback run's is on review 2, and issue 1 gets the short note.
+  const takeover = (session: string) => JSON.stringify(
+    `An agent started on \`agent/issue-1\`. To take over, run \`claude --resume ${session}\` in \`${pooled}\`.`)
+  useStore(storeFixture(['store.create("me/yard", "issue", "Mine")',
+    `store.comment("me/yard", 1, ${takeover(first)})`,
+    'store.create("me/yard", "review", "Fix mine", branch="agent/issue-1", fixes=[1])',
+    `store.comment("me/yard", 2, ${takeover(feedback)})`,
+    'store.comment("me/yard", 1, "An agent started on feedback from #2.")'].join('\n')))
+  const desk = { id: 'yard', repo: 'me/yard', owner: 'me', title: 'Yard', main } as Desk
+  const log = await agentLogOf(desk, 1)
+  assert.deepEqual([log?.session, log?.worktree, log?.sessions], [feedback, pooled, 2])
+  assert.match(log?.lines[0] ?? '', /→ Bash: just test$/)
+})
+
+test('a running chore\'s Agent Log reads the session written since it started on its branch\'s worktree', async t => {
+  const signIn = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), 'agent-desk-claude-'))
+  const home = mkdtempSync(join(tmpdir(), 'agent-desk-log-'))
+  t.after(() => {
+    useStore(storePath())
+    rmSync(home, { recursive: true, force: true })
+    rmSync(process.env.CLAUDE_CONFIG_DIR!, { recursive: true, force: true })
+    if (signIn === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = signIn
+    }
+  })
+  const main = join(home, 'yard')
+  const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.name=t', '-c', 'user.email=t@t',
+    '-c', 'commit.gpgsign=false', ...args])
+  mkdirSync(main)
+  git('init', '--quiet', '--initial-branch', 'main')
+  git('commit', '--quiet', '--allow-empty', '-m', 'start')
+  // The audit runs in pooled worktree 1, which an issue's agent used before; another chore runs in worktree 2.
+  const pooled = `${main}-agent-1`
+  const other = `${main}-agent-2`
+  git('worktree', 'add', '--quiet', '-b', 'agent/chore-audit-20261212-1000', pooled)
+  git('worktree', 'add', '--quiet', '-b', 'agent/chore-audit-security-20261212-1000', other)
+  const earlier = '66e614cb-01aa-42f9-b080-35e44d2caf59'
+  const chore = '77e614cb-01aa-42f9-b080-35e44d2caf59'
+  const security = '88e614cb-01aa-42f9-b080-35e44d2caf59'
+  const call = (command: string) => `${JSON.stringify({ type: 'assistant', timestamp: '2026-12-12T10:05:00Z',
+    message: { content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } })}\n`
+  const write = (worktree: string, session: string, command: string, at: number) => {
+    const folder = transcriptFolder(worktree)
+    mkdirSync(folder, { recursive: true })
+    writeFileSync(join(folder, `${session}.jsonl`), call(command))
+    utimesSync(join(folder, `${session}.jsonl`), at, at)
+  }
+  const started = Date.parse('2026-12-12T10:00:00Z') / 1000
+  write(pooled, earlier, 'git status', started - 600)
+  write(pooled, chore, 'agent-desk issue list', started + 300)
+  write(other, security, 'gitleaks detect', started + 400)
+  const run = (skill: string, session: string | null) => [`run = store.request_run("me/yard", "chore", "${skill}")`,
+    'store.run_started(run, "u.service")',
+    'db.execute("UPDATE runs SET started_at = ? WHERE id = ?", ("2026-12-12T10:00:00Z", run))', 'db.commit()',
+    ...session ? [`store.run_session(run, "${session}")`] : []]
+  useStore(storeFixture([...run('audit', null), ...run('audit-security', security),
+    'store.request_run("me/yard", "agent", "3")'].join('\n')))
+  const desk = { id: 'yard', repo: 'me/yard', owner: 'me', title: 'Yard', main } as Desk
+  // Before the run's row names its session, the newest written since the run started shows.
+  const log = await choreLogOf(desk, 1)
+  assert.deepEqual([log?.session, log?.worktree, log?.sessions], [chore, pooled, 1])
+  assert.match(log?.lines[0] ?? '', /→ Bash: agent-desk issue list$/)
+  assert.equal((await choreLogOf(desk, 2))?.session, security)
+  // An agent's run, or a run the project doesn't have, has no chore log.
+  assert.equal(await choreLogOf(desk, 3), null)
+  assert.equal(await choreLogOf(desk, 9), null)
 })
 
 test('a merged log\'s beat lines lose their mark and are listed by index', () => {
@@ -423,8 +558,8 @@ test('a change to the store reaches a connected page, and a page that reconnects
   }
 })
 
-test('a card\'s button that fails toasts why after its project\'s name, one that works sends nothing, and no state '
-  + 'carries a note', async () => {
+test('a card\'s button that fails toasts why after its project\'s name as an error, one that works sends nothing, and no '
+  + 'state carries a note', async () => {
   const row: Row = { key: 'next-80', text: 'Paint the shed', number: 80, title: 'Paint the shed',
     actions: ['open', 'ready', 'close'] }
   const board: Board = { at: '', runners: [], needs: [], merging: [], design: [], designTotal: 0, queued: [],
@@ -452,9 +587,12 @@ test('a card\'s button that fails toasts why after its project\'s name, one that
     await press('close')
     answer = null
     await press('ready')
-    assert.equal((await page.next(one => one.event === 'toast')).data.text, 'Game: Couldn\'t label #80.')
+    // A failed command's toast carries the error tone, which colors its edge red on the page.
+    assert.deepEqual((await page.next(one => one.event === 'toast')).data,
+      { text: `Game: Couldn't label #80. ${JOURNAL_HINT}`, tone: 'error' })
     await press('close')
-    assert.equal((await page.next(one => one.event === 'toast')).data.text, 'Game: Couldn\'t close #80.')
+    assert.deepEqual((await page.next(one => one.event === 'toast')).data,
+      { text: `Game: Couldn't close #80. ${JOURNAL_HINT}`, tone: 'error' })
     assert.equal(page.sent.filter(one => one.event === 'toast').length, 2)
     assert.equal(page.sent.some(one => 'note' in one.data), false)
   } finally {
@@ -496,7 +634,7 @@ test('a mode set outside the page reads every board again with no store event, s
   try {
     setMode({ state: 'manual', picked: [] }, 1_000)
     await catchUp()
-    assert.equal(noteOf(), 'waits for Start')
+    assert.equal(noteOf(), 'waiting for you to press Start')
     const before = reads
     await catchUp()
     assert.equal(reads, before)
@@ -505,7 +643,7 @@ test('a mode set outside the page reads every board again with no store event, s
     setMode({ state: 'held', before: 'manual', picked: ['me/yard#5'] }, 2_000)
     await catchUp()
     assert.equal(reads, before + 1)
-    assert.equal(noteOf(), 'picked; starts on Resume')
+    assert.equal(noteOf(), 'you pressed Start; starts when you press Resume')
   } finally {
     host.run = real
     desks.clear()
@@ -521,10 +659,10 @@ async function freePort(): Promise<number> {
   return port
 }
 
-/** Runs `node web/server.ts` on `port` with `env`, resolving once it listens. */
+/** Runs `node web/server.ts` on `port` with `env` in a process group of its own, resolving once it listens. */
 async function startServer(port: number, env: NodeJS.ProcessEnv): Promise<ChildProcess> {
   const child = spawn(process.execPath, [join(HERE, 'server.ts')], { env: { ...env, AGENT_DESK_WEB_PORT: String(port) },
-    stdio: ['ignore', 'pipe', 'inherit'] })
+    stdio: ['ignore', 'pipe', 'inherit'], detached: true })
   await new Promise<void>((listening, failed) => {
     let out = ''
     child.stdout?.on('data', chunk => {
@@ -536,6 +674,29 @@ async function startServer(port: number, env: NodeJS.ProcessEnv): Promise<ChildP
     child.on('exit', code => failed(new Error(`the server exited with ${code} before it listened`)))
   })
   return child
+}
+
+/**
+ * Stops a server startServer ran, with the programs it started, such as its usage reading, and resolves once every
+ * process in its group has ended, so nothing they write lands after the test.
+ */
+async function stopServer(server: ChildProcess): Promise<void> {
+  if (server.pid === undefined) return
+  const group = -server.pid
+  try {
+    process.kill(group, 'SIGTERM')
+  } catch {
+    return
+  }
+  // The group lasts until its last process ends and this process reaps the server.
+  for (;;) {
+    try {
+      process.kill(group, 0)
+    } catch {
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
 }
 
 test('a page that reconnects to a server that just restarted gets its boards, not empty ones', async () => {
@@ -553,8 +714,9 @@ test('a page that reconnects to a server that just restarted gets its boards, no
   mkdirSync(join(home, 'bin'))
   writeFileSync(join(home, 'bin', 'gh'), '#!/bin/sh\nexit 1\n')
   chmodSync(join(home, 'bin', 'gh'), 0o755)
+  // A Claude folder with no sign-in, so the server's usage reading stops at the missing token and sends no request.
   const env = { ...process.env, XDG_CONFIG_HOME: join(home, 'config'), XDG_STATE_HOME: join(home, 'state'),
-    PATH: `${join(home, 'bin')}:${process.env.PATH ?? ''}` }
+    CLAUDE_CONFIG_DIR: join(home, 'claude'), PATH: `${join(home, 'bin')}:${process.env.PATH ?? ''}` }
   const port = await freePort()
   let server = await startServer(port, env)
   let page = openStream(port, undefined, port)
@@ -564,8 +726,7 @@ test('a page that reconnects to a server that just restarted gets its boards, no
 
     // The server stops under the open page and starts again; the page comes back naming the last id it saw, which
     // is the store's newest, and its first state holds the board under that id.
-    server.kill()
-    await new Promise(resolve => server.once('exit', resolve))
+    await stopServer(server)
     page.close()
     server = await startServer(port, env)
     page = openStream(port, first.id, port)
@@ -575,7 +736,8 @@ test('a page that reconnects to a server that just restarted gets its boards, no
     assert.deepEqual(openTitles(resumed), ['Paint the fence'])
   } finally {
     page.close()
-    server.kill()
+    // The server writes its usage file into the home as it runs, so the home goes only once the server has stopped.
+    await stopServer(server)
     rmSync(home, { recursive: true, force: true })
   }
 })

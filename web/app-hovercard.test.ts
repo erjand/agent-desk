@@ -204,7 +204,7 @@ test('a hovercard reads its item again only once the one it read is a minute old
 
 test('a hovercard that cannot be read says so, and keeps the card it read before', async t => {
   await rest(t, link('#barn:31'))
-  assert.equal(shown(), 'Could not read #31.')
+  assert.equal(shown(), 'Couldn\'t read #31.')
   hideHovercard()
 
   served.set('barn:32', card(32, 'Oil the hinge'))

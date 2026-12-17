@@ -377,10 +377,24 @@ export const GOLDEN: StoreBoard = {
     "queue": [
       {
         "pr": 17,
-        "note": "next to merge"
+        "note": "next to merge",
+        "state": "waiting",
+        "since": 1793361600
       }
     ],
-    "dropped": []
+    "dropped": [],
+    "slots": [
+      {
+        "text": "check slot 1: #13 own check, running under 1 min",
+        "late": false
+      },
+      {
+        "text": "check slot 2: free",
+        "late": false
+      }
+    ],
+    "waiting": [],
+    "moved": null
   },
   "fixes": [
     {

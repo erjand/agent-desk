@@ -8,7 +8,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chore_repeat  # noqa: E402
 import dispatch  # noqa: E402
+import landing  # noqa: E402
 import memory  # noqa: E402
 import run_control  # noqa: E402
 import run_units  # noqa: E402
@@ -55,6 +57,84 @@ class GateTest(DispatchCase):
         self.dispatcher.tick()
         self.assertEqual([self.status(run) for run in runs], ["running"] * 3 + ["requested"])
         self.assertEqual(self.status(fix), "requested")
+
+    def test_branch_mode_runs_an_agent_a_chore_and_a_fix_one_at_a_time_and_says_which_unit_holds_it(self):
+        self.configure({"slots": {"agent": 2}, "worktree": {"mode": "branch"}})
+        agent, chore, fix = self.request("agent", "1"), self.request("chore", "audit"), self.request("fix", "9")
+        self.dispatcher.tick()
+        # The merge queue's fix goes first, as it always does.
+        self.assertEqual([self.status(run) for run in (agent, chore, fix)], ["requested", "requested", "running"])
+        unit = self.store.run(fix)["unit"].removesuffix(".service")
+        self.assertEqual(self.waits(chore), ("slot", f"branch mode: {unit} holds the checkout"))
+        self.assertIn(f"Run {agent} waits: its project is in Branch mode and {unit} holds the checkout.", self.said)
+        for ended, now in ((fix, agent), (agent, chore)):
+            self.end(ended)
+            self.dispatcher.tick()
+            self.assertEqual([run for run in (agent, chore, fix) if self.status(run) == "running"], [now])
+
+    def test_ten_chores_queued_in_branch_mode_run_one_at_a_time(self):
+        self.configure({"slots": {"chore": 3}, "worktree": {"mode": "branch"}})
+        chores = [self.request("chore", f"audit-{n}") for n in range(10)]
+        for chore in chores:
+            self.dispatcher.tick()
+            self.assertEqual([run for run in chores if self.status(run) == "running"], [chore])
+            self.end(chore)
+        self.assertEqual(len(self.systemd.started), 10)
+
+    def test_a_kind_at_0_never_runs_in_branch_mode_and_the_wait_names_its_slot(self):
+        self.configure({"slots": {"fix": 0}, "worktree": {"mode": "branch"}})
+        fix = self.request("fix", "9")
+        self.dispatcher.tick()
+        self.assertEqual(self.waits(fix), ("slot", "a free fix slot"))
+
+    def test_runs_that_copy_seeds_wait_while_the_main_checkout_syncs_and_after_its_sync_failed(self):
+        self.configure({"slots": {"agent": 2}, "worktree": {"seeds": ["target"]}})
+        (self.checkout / ".git").mkdir()
+        claim = landing.claim_sync(self.checkout)
+        try:
+            agent, chore, fix = self.request("agent", "1"), self.request("chore", "audit"), self.request("fix", "9")
+            # A discussion reads main in a worktree without seeds, so it goes on.
+            discussion = self.request("agent", "idea-5")
+            self.dispatcher.tick()
+            self.assertEqual([self.status(run) for run in (agent, chore, fix, discussion)],
+                             ["requested", "requested", "requested", "running"])
+            for run in (agent, chore, fix):
+                self.assertEqual(self.waits(run), ("sync", "main checkout sync"))
+            self.assertIn(f"Run {agent} waits: the main checkout's sync runs.", self.said)
+            landing.note_sync(self.checkout, {"state": "failed", "command": "just build", "at": 1, "code": 2})
+        finally:
+            claim.close()
+        self.time += dispatch.RETRY_SECONDS
+        self.dispatcher.tick()
+        self.assertEqual(self.waits(agent), ("sync", "the failed main checkout sync"))
+        self.assertIn(f"Run {fix} waits: the main checkout's sync failed.", self.said)
+        landing.note_sync(self.checkout, None)
+        self.time += dispatch.RETRY_SECONDS
+        self.dispatcher.tick()
+        self.assertEqual([self.status(run) for run in (agent, chore, fix)], ["running"] * 3)
+
+    def test_a_project_without_seeds_starts_its_runs_while_its_main_checkout_syncs(self):
+        (self.checkout / ".git").mkdir()
+        claim = landing.claim_sync(self.checkout)
+        self.addCleanup(claim.close)
+        agent = self.request("agent", "1")
+        self.dispatcher.tick()
+        self.assertEqual(self.status(agent), "running")
+
+    def test_a_switch_between_modes_leaves_the_working_run_and_applies_to_the_next(self):
+        first, second = self.request("agent", "1"), self.request("agent", "2")
+        self.dispatcher.tick()
+        self.hold = {"state": "running", "picked": [], "slots": {REPO: {"worktree": "branch"}}}
+        third = self.request("chore", "audit")
+        self.dispatcher.tick()
+        self.assertEqual([self.status(run) for run in (first, second, third)], ["running", "running", "requested"])
+        self.assertEqual(self.systemd.stopped, [])
+        self.end(first)
+        self.dispatcher.tick()
+        self.assertEqual(self.status(third), "requested")
+        self.hold = {"state": "running", "picked": [], "slots": {}}
+        self.dispatcher.tick()
+        self.assertEqual(self.status(third), "running")
 
     def test_a_target_runs_once_at_a_time_and_its_later_requests_keep_their_order(self):
         first = self.request("agent", "5")
@@ -142,7 +222,7 @@ class GateTest(DispatchCase):
         # A gate that changes records at once, and Resume back to the same memory reason records it again.
         self.hold = {"state": "held", "picked": []}
         self.dispatcher.tick()
-        self.assertEqual(self.waits(run), ("mode", "Resume"))
+        self.assertEqual(self.waits(run), ("mode", "you to press Resume"))
         self.hold = {"state": "running", "picked": []}
         self.dispatcher.tick()
         self.assertEqual(self.waits(run), ("memory", "memory pressure under 5%, now 12%"))
@@ -151,7 +231,7 @@ class GateTest(DispatchCase):
         self.hold = {"state": "held", "picked": []}
         run = self.request("fix", "4")
         self.dispatcher.tick()
-        self.assertEqual(self.waits(run), ("mode", "Resume"))
+        self.assertEqual(self.waits(run), ("mode", "you to press Resume"))
         run_control.cancel_run(self.store, run)
         self.dispatcher.tick()
         self.assertEqual((self.status(run), self.waits(run)), ("cancelled", (None, None)))
@@ -356,6 +436,25 @@ class RestartTest(DispatchCase):
         self.assertEqual(self.status(run), "lost")
         self.assertEqual(self.dispatcher.running, {})
 
+    def test_a_lost_chore_run_ends_its_queue(self):
+        with chore_repeat.queues() as data:
+            chore_repeat.set_times(data, REPO, "audit", "forever")
+            chore_repeat.set_times(data, REPO, "refactor", "forever")
+        audit, refactor = self.request("chore", "audit"), self.request("chore", "refactor")
+        self.dispatcher.tick()
+        # The audit run's unit vanishes while the dispatcher runs, and the refactor run's while it is down.
+        self.systemd.live.discard(self.store.run(audit)["unit"])
+        self.time += dispatch.RECONCILE_SECONDS
+        self.dispatcher.tick()
+        self.assertEqual(self.status(audit), "lost")
+        with chore_repeat.queues() as data:
+            self.assertEqual(data, {REPO: {"refactor": "forever"}})
+        self.systemd.live.discard(self.store.run(refactor)["unit"])
+        self.new_dispatcher()
+        self.assertEqual(self.status(refactor), "lost")
+        with chore_repeat.queues() as data:
+            self.assertEqual(data, {})
+
     def test_the_dispatcher_starts_nothing_once_the_schema_is_newer_than_its_code(self):
         self.store.db.execute(f"PRAGMA user_version = {store.SCHEMA_VERSION + 1}")
         run = self.request_raw()
@@ -506,6 +605,7 @@ class ModeTest(DispatchCase):
         for kind, run in requests.items():
             with self.subTest(kind=kind):
                 self.assertEqual(self.status(run), "requested")
+                self.assertEqual(self.waits(run), ("mode", "you to press Start"))
                 self.assertIn(f"Run {run} waits: the desk is in Manual and nobody pressed Start on it; Start runs it.",
                               self.said)
 

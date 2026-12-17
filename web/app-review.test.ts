@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { KEYS, ui } from './app-state.js'
-import { fileAt, fileTree, followMark, headerReviewButtons, lineKey, markFileInView, pinnedHeight, placeComments,
-  readingLine, REVIEW_KEYS, reviewButtons, scrollToShow, TreeRows, unsentCount } from './app-review.js'
+import { KEYS, startsWrapped, ui } from './app-state.js'
+import { fileAt, Files, fileTree, followMark, headerReviewButtons, lineKey, markFileInView, pinnedHeight,
+  placeComments, readingLine, REVIEW_KEYS, reviewButtons, scrollToShow, toggleWrap, TreeRows, unsentCount,
+  WrapToggle } from './app-review.js'
 
 const FILES = [
   { path: 'gate.txt', additions: 1, deletions: 1, lines: [
@@ -308,4 +309,74 @@ test('a folded folder holding the file in view takes the mark, and an open one l
   assert.deepEqual(drawn(), [['web/app.js', 'd:7:web/app.js']])
   ui.fileInView = null
   ui.treeFolded = new Set()
+})
+
+function storage(stored: Map<string, string>) {
+  Object.assign(globalThis, { localStorage: { getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value) } })
+}
+
+type Drawn = { type?: unknown; props?: Record<string, unknown> } | Drawn[] | string | number | boolean | null
+  | undefined
+
+/** The classes of the boxes that hold a diff, with the diffs and the comments above them drawn in place. */
+function diffBoxes(tree: Drawn): string[] {
+  if (Array.isArray(tree)) {
+    return tree.flatMap(diffBoxes)
+  }
+  if (tree === null || typeof tree !== 'object') {
+    return []
+  }
+  if (typeof tree.type === 'function') {
+    // The other parts, such as a comment's Markup, take hooks that need a render.
+    const part = tree.type as (props: unknown) => Drawn
+    return ['Diff', 'AsideComments'].includes(part.name) ? diffBoxes(part(tree.props)) : []
+  }
+  const own = String(tree.props?.class ?? '')
+  return [...own.startsWith('diff-scroll') ? [own] : [], ...diffBoxes(tree.props?.children as Drawn)]
+}
+
+test('Wrap Lines starts on, shows its state, and a press switches the diffs and remembers the choice', () => {
+  const stored = new Map<string, string>()
+  storage(stored)
+  const was = ui.diffWrap
+  try {
+    ui.diffWrap = true
+    const pressed = () => (WrapToggle() as { props: Record<string, unknown> }).props['aria-pressed']
+    const pr = { number: 7, tip: 'abc', state: 'open', files: FILES,
+      lineComments: [comment(4, 'gate.txt', 5, null, true)] }
+    pr.lineComments[0] = { ...pr.lineComments[0], code: [{ line: 5, text: 'gone' }] } as typeof pr.lineComments[0]
+    const boxes = () => diffBoxes(Files({ pr, desk: 'd', reload: () => {} }) as Drawn)
+    assert.equal(pressed(), 'true')
+    // The file's diff and the outdated comment's code above it.
+    assert.deepEqual(boxes(), ['diff-scroll wrap', 'diff-scroll wrap'])
+    toggleWrap()
+    assert.equal(ui.diffWrap, false)
+    assert.equal(pressed(), 'false')
+    assert.deepEqual(boxes(), ['diff-scroll', 'diff-scroll'])
+    assert.equal(stored.get('diff-wrap'), 'false')
+    toggleWrap()
+    assert.equal(ui.diffWrap, true)
+    assert.equal(stored.get('diff-wrap'), 'true')
+  } finally {
+    ui.diffWrap = was
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+
+test('the diffs start wrapped unless this browser remembers turning Wrap Lines off', () => {
+  const stored = new Map<string, string>()
+  storage(stored)
+  try {
+    assert.equal(startsWrapped(), true, 'nothing stored starts wrapped')
+    stored.set('diff-wrap', 'false')
+    assert.equal(startsWrapped(), false)
+    for (const other of ['true', '{', '0', '"off"']) {
+      stored.set('diff-wrap', other)
+      assert.equal(startsWrapped(), true, `${other} starts wrapped`)
+    }
+  } finally {
+    Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+  assert.equal(startsWrapped(), true, 'a page without storage starts wrapped')
 })

@@ -15,6 +15,417 @@ into this file.
 
 The changes since the last release sit in [`changelog.d/`](changelog.d/README.md).
 
+## [0.4.2] - 2026-12-17
+
+### Added
+
+- With a picture open over the web page, Right and Left, or the arrow button on each side, show the next and previous
+  picture of the item's open tab, across its description and comments. Closing the picture scrolls the page to the one
+  last shown. (#1002)
+
+### Fixed
+
+- Publishing a release no longer stops when GitHub hasn't listed the hosted test run yet. It waits for the run to
+  appear before it polls the run's state. (#1000)
+- The hosted test passes on the public tree. Ten tests in `test_work_scripts` read the prompt's opener outside their
+  test project and failed there, which kept 0.4.1 out of the public repository.
+- An agent or fix run no longer starts in a worktree that your own session holds through `agent-desk start`. The run
+  waits in Queued, its card names the session, and it starts once the session ends. `agent-desk fixes tick` doesn't ask
+  for a fix of that review meanwhile. (#972)
+- An agent run, `agent-desk start`, and `agent-desk worktree --pool` no longer work in the main checkout when it has the
+  issue's branch checked out. The run waits in Queued, and its card says to switch the main checkout to another
+  branch. (#972)
+- A run's log names a pooled worktree it passes over because another run holds it. (#972)
+- When you cancel a discussion of an idea or the check of a parent issue, the desk records the run as cancelled, and its
+  note says the run was cancelled or timed out. It no longer says that the run failed. (#984)
+- On a Codex run, Stop Command ends a command that has a part in parentheses or a shell loop in a pipe still running.
+  Before, it said it couldn't identify the command's shell and left the command running. (#987)
+- When a review's check fails, its Needs You row and the fix agent's brief don't give a cargo progress line such as
+  `Checking quick-error v2.0.1`, git's `HEAD is now at` line, or an echoed command with a flag such as
+  `--error-on-warnings` as the reason anymore. They quote the test or error that failed. (#989)
+- When an issue or chore run ends and agent-desk can't read the branch's reviews, the run says so and keeps the
+  worktree and the branch, and the issue stays in progress. Before, the run took the failed read for a missing review,
+  moved the issue back to Open, and removed its worktree. (#997)
+- A failed check's reason no longer quotes a JSON log line with a level below error, such as a warning an app logs in a
+  test that passes, ahead of the line that says what failed. (#1004)
+- When a review's check fails, its Needs You row quotes the first line of the log that names a failed test. Before, it
+  could quote an earlier line that only held a word such as `fails`. (#1011)
+
+## [0.4.1] - 2026-12-17
+
+### Added
+
+- `checkMemoryGB` in `.agent-desk.json` gives a project's branch checks a memory ceiling other than an agent run's,
+  and `agent-desk doctor` reports a value that isn't a whole number of GB above 0. (#872)
+- With History open, a second `/` typed into the list's empty search box moves to History's search box and selects
+  its text. The `?` dialog lists it under Move Around. (#882)
+- An open issue's page has Edit in its sidebar's Dependencies section, which adds and removes the issues that block it
+  and sets or clears its parent. The page refuses a number that isn't one of the project's issues, an issue blocking
+  itself, and a parent that would make a loop of sub-issues, and says why. `agent-desk issue edit --remove-parent`
+  takes an issue out from under its parent. (#902)
+- While the merge queue holds reviews, the web page's Merging list and `agent-desk merges` say what holds each check
+  slot, whether it's a review's own check or a merge check, and how long it has run against the project's usual check
+  time; which checks wait for a slot, in the order they start, with when each was asked for; and when `main` last moved
+  and by what. A queued review whose own check runs or waits says so beside its place, such as `after #1454 · own
+  check running 6 min`. (#910)
+- A running chore's page on the web page opens on an Agent Log tab that follows the chore agent's Claude Code or Codex
+  session live, with its session ID, its age, and Copy Take Over Command, as an issue's Agent Log tab does. (#912)
+- You can change the order reviews merge in. Drag a review in Merging on the web page, or use Move Up, Move Down, Move to
+  Top, and Move to Bottom there or in the pane, or run `agent-desk merges move <n> --before <m>` or `--after <m>`. A
+  review moved ahead of the one the queue is merging goes first, and the other waits its turn again.
+
+### Changed
+
+- A review in Merging whose check has no slot yet reads `waiting for a check slot`, in place of `checks queued, 1 of 1
+  for a slot`. When several checks wait, it adds the place, such as `2nd in line`.
+- A follow-up that a comment sent to the agent asked for on an issue, and the discussion of an idea, hold a place in
+  Queued's start order while they wait. Move Up, Move Down, Move to Top, Move to Bottom, dragging, and `agent-desk
+  queue order` work on them, and the order you set is the order they take a free agent slot. A follow-up joins at the
+  top and a discussion at the end. (#871)
+- The web page writes History's times, the "In Needs You since" tooltip, and an edited comment's "Edited" tooltip on
+  the 24-hour clock the header and usage gauges use, such as `20:47`. (#877)
+- On a review's Checks tab, Details opens the check's log in a box under its row instead of in a new browser tab,
+  and pressing it again closes the box. While the check runs, the log updates every few seconds and follows its newest
+  line, and the row's state flips to passed or failed without a reload. A long log shows its last 600 lines, and the
+  box's Open Raw link opens the whole log. (#884)
+- Issues the create-issue skill files open with a Problem section in place of Goal. It says what someone runs into
+  now in plain words, then gives a **Now:** and **After:** example. The New Issue form's body starts from
+  `## Problem` for a project without its own task template. (#899)
+- `agent-desk issue create` and `agent-desk issue edit` refuse a link that knots the dependency tree, the way the web
+  page does: an issue that blocks itself or is its own parent, a parent that sits under the issue among its
+  sub-issues, and a blocker or parent that's a review. Each refusal says why, exits 1, and leaves the issue as it was.
+  (#904)
+- A review's Checks tab shows each check's log under its row as soon as it opens. Click a row, or its caret, to fold
+  its log or open it again; a folded log stays folded while you stay on the page. The Details button is gone. (#916)
+- While a project's `sync.run` runs in the main checkout after a merge, the merge queue lands nothing and no branch
+  check of the project starts, so no check tests a half-built checkout. Merging says the queue waits for the sync.
+  A `sync.run` that fails holds the queue and the checks, and Needs You names the command and the journal that holds
+  its output. `agent-desk merges sync` runs the sync again, and `agent-desk merges resume` ends the hold. (#919)
+- In a project with `worktree.seeds`, agent, chore, and fix runs wait while the main checkout's `sync.run` runs, and
+  after one that failed, so no run copies half-built seeds into its worktree. Their Queued card says they wait for
+  the sync in the main checkout. Discussions of ideas, and runs in projects without seeds, start as before. (#920)
+- The merge queue starts a project's `sync.run` and `worktree.prune` in a systemd unit of their own,
+  `agent-desk-sync-<owner>__<repo>.service`, instead of running them inside the merge tick. A long sync no longer
+  holds up other projects' merge queues and pushes, and a failed sync's note names that unit's journal. (#921)
+- The hourly sweep deletes each check slot numbered above the project's check count once no check holds it, with its
+  worktree and build folder, so lowering the count with `agent-desk slots` frees the disk the extra slots held. (#927)
+- The web page's `?` keyboard shortcuts sheet lists Ctrl+Enter in its Confirm and Cancel section, as the key that
+  comments, saves, or creates from a text box. (#931)
+- The keys sheet that `?` opens dims the page as much as the Server and Delete dialogs do, and the web page's popovers,
+  toasts, and dialogs share one shadow. (#932)
+- Audit with Claude's message to the Chat writes the Resources view's reading time as 24-hour `HH:MM`, such as
+  `read at 09:28`, the way the view's Updated line and the rest of the page write times. (#934)
+- A review whose check reached its time limit with no failed test says so in Needs You and in the merge queue, such as
+  `test ran out of time twice with no failed test, merged with main at 01840f3`. Its row has Merge, which checks it
+  again. (#943)
+- When a check gets a second attempt, the review's Checks tab on the web page lists both attempts, each with its number,
+  its result, and its log. So when one attempt fails a test and the other reaches its time limit, you can open the log
+  that names the failed test. (#958)
+- `agent-desk issue view` and `agent-desk review view` exit 4 instead of 1 for an item the store doesn't have, so a
+  script can tell it from a failed read. (#973)
+- When the next review to merge needs a check slot and none is free, a queued review whose checks already run goes ahead
+  of it, so the review at the top of Merging is the one running. A review you put first yourself stays first.
+- While an auto-fix works on the next review to merge, a queued review whose checks already run goes ahead of it, so the
+  review running its tests is at the top of Merging. It goes back behind the review under the fix once its checks end.
+- Merging on the web page reads as a queue. Each review shows its place in the order they merge and a timer for how long
+  it has been merging or waiting, with its check's progress under its title. The lines above the list about `main`,
+  check slots, and waiting checks are gone from the page, and `agent-desk merges` still prints them. Reviews no longer
+  read `after #12`, and the pane shows the same order and times.
+- A review, check, or run held by a sync reads `waiting for main checkout sync`, in place of `waits for the sync in the
+  main checkout`.
+
+### Fixed
+
+- A button that asks to confirm, such as Move to Open or a review's Close Without Merging, stays in its place on the web
+  page with Confirm and Cancel in a popover under it, so the card's title and other buttons no longer shift.
+  Pressing the button again cancels.
+- Pressing a History row for a merged PR that an agent opened for an issue shows the PR with its issue, as the list's
+  card for that review does, so its page has the Issue and Agent Log tabs. It opens at the Review tab. (#878)
+- In the web page's light theme, PR numbers, the `review` badge, and other green status text are dark enough to meet
+  WCAG AA contrast, including on History's selected row. (#879)
+- In the web page's light theme, the group headings, such as Working, Queued, and Merging, and the warning text, such
+  as a stalled note or the `stopped` badge, are dark enough to meet WCAG AA contrast. (#880)
+- On the web page's History panel, the selected row's accent bar no longer covers the first digit of its time, and
+  the column headings line up with the text under them. (#881)
+- In Branch mode, a run that can't have the project's one checkout waits in Queued instead of making a worktree of
+  its own and copying the seeds. Its card names the checkout and why: the uncommitted files, or the interactive
+  session or process that holds it. (#883)
+- Opening an issue with work behind it on the web page no longer writes a `command failed ... issue delete` error to
+  the server's log. A delete the store refuses, and a Delete Issue check that fails another way, still log. (#894)
+- A run that takes a pooled worktree, including the one checkout in Branch mode, runs the project's `worktree.prune`
+  there before `worktree.setup`, so the worktree's build folder no longer grows with every run. A prune that fails
+  says so in the run's log and the run goes on. (#909)
+- Cleanup after a review closes no longer leaves an agent run going unseen when the dispatcher starts one of the
+  issue's waiting requests just as cleanup drops it. Stopping a target's runs now drops its waiting requests in one
+  write, so the dispatcher can't start them midway. (#926)
+- The web page's keys no longer act on the cards behind the keyboard shortcuts sheet. While `?` shows the sheet, keys
+  such as `j` or a card's action key do nothing, and `?`, Escape, or a click closes it as before.
+- A Chat turn that fails before Claude answers, such as when Claude Code isn't logged in, shows its error once, as a
+  red note. It no longer also shows the same text as if Claude had replied, and a reload shows the note too. (#933)
+- The merge queue doesn't ask for an auto-fix when a review's checks ran out of time and no test failed. The review
+  leaves the queue with that reason after the second attempt, so the reviews behind it move up. (#943)
+- An issue in Needs Design shows `needs-design` among its labels on the web page. Pressing it in the label picker takes
+  it off and moves the issue to Open, as Designed does. An issue that is also labelled `backlog` or `idea` stays in that
+  group. (#944)
+- Needs You lists an open review once when its automatic fix or an agent's run on it fails. The review's row keeps its
+  state and buttons, starts its note with how the run ended, such as `auto-fix failed`, and offers the run's Log, and
+  Retry or Continue for an agent's run. The failure leaves the row once a later run or a new commit answers it. (#945)
+- A stopped issue whose agent left an unfinished draft has one row in Needs You, which names the draft. (#945)
+- When one attempt of a check fails a test and the other reaches its time limit, the auto-fix's agent gets the log of
+  the attempt that failed the test. The reason a review leaves the merge queue names that attempt's tests too. (#949)
+- A review you merge while the desk checks it again against a newer main keeps its passed checks in the merge queue. When
+  main breaks its checks, the review holds the queue for an auto-fix instead of leaving with `checks failed`. It
+  applies to projects that set `testOnBaseMove`. (#950)
+- When one attempt of a check fails a test and the other reaches its time limit, the review's row in Needs You and the
+  Fix button's comment quote the attempt that failed the test. (#953)
+- A review you close while the merge queue tests it together with others doesn't merge anymore. The batch starts again
+  without it, and the closed review leaves the queue. (#968)
+- Taking every review out of the merge queue while some of them are tested together stops their check within about a
+  minute and deletes its `merge-queue/` branch. The check used to run to its end, holding a check slot and its memory.
+  (#969)
+- `agent-desk issue list --search` reads GitHub's `in:title`, `in:body`, and `in:title,body` as where to look, so a
+  search such as `merge queue in:title` finds the issues with that text in the title instead of finding none. (#970)
+- A worktree taken with `agent-desk start` or `agent-desk worktree --pool` is free once the session that took it ends,
+  even when another program gets the session's process number, as after a reboot. A hold taken before this release
+  doesn't count, so run `agent-desk start` again for a session that was open during the update. (#971)
+- When agent-desk can't read its store for a moment, it doesn't start a chore you're holding back, remove the worktree
+  of an issue that is in progress, waiting, or on hold, or give a serial slot to a second issue. An issue that landed
+  on main in a stack no longer stays in progress because its state couldn't be read. (#973)
+- When a review's check fails, its Needs You row, the Fix button's comment, and the fix agent's prompt name the test
+  that failed. They no longer quote passing tests whose names hold a word such as `error` or `panics`. (#975)
+- A check that times out after a .NET test fails in under a millisecond, takes a minute or longer, or has arguments in
+  its name counts as failed, and so does one with a Rust test that crashed or failed each of its retries. The reason
+  names the test, and the review gets a fix. It used to say that no test failed. (#976)
+- A worktree whose changes git can't read, as after a power cut damages its index file, keeps its uncommitted edits.
+  Runs pass over it, and the sweep and the cleanup after a review keep it and its branch. Each prints `git can't read
+  its changes.` with git's error. Before, agent-desk took it for a clean worktree and could delete it. In Branch mode,
+  the project's runs wait in Queued with that reason on their cards. (#977)
+- After you stop a fix run in a pooled worktree, or it hits its time limit, the next run there runs `worktree.recover`,
+  as it does after a stopped agent, chore, or review run. (#978)
+- Stop Command ends the processes a command starts while it's being stopped, also when one of its older processes
+  ignores the stop or outlives the command's shell, and names them in its message. (#979)
+- A review that conflicts with main, or whose checks main broke, gets its auto-fix while the reviews ahead of it in the
+  merge queue wait on their own worktrees, such as on uncommitted changes. Before, no fix started, and the review left
+  the queue after an hour. (#980)
+- Fix on a review that merges into a branch other than `main` asks the agent to merge that branch, and a finished
+  draft's row in Needs You names the branch it conflicts with. Both named `main` for every review. (#981)
+- Move Up, Move Down, Move to Top, and Move to Bottom work on a review in Merging on the web page. The server refused
+  them with `that row has moved; refresh`.
+- A review in Merging whose checks just ended reads `checks failed` or `checks passed` at once, instead of `checks
+  running` until the merge queue's next turn, and a check on its second try says so.
+
+### Security
+
+- The first `agent-desk backup` creates the backup repository with mode 0700, so other accounts on the machine can't
+  read the issues, reviews, and comments it holds. `agent-desk doctor` warns when group or others can enter an
+  existing backup repository, and prints the `chmod 700` that fixes it. (#911)
+
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- The chore timer holds the shared `audit-ux` skill back by its open issues labelled `ux`, as it does `audit` and
+  `audit-security`.
+- The config's `checkCPUs` caps how many CPU threads' time a branch check uses at once, so a check runs at a steady
+  load instead of filling every core.
+- `worktree.recover` in `.agent-desk.json` names a command a branch check runs in its slot when the check before it
+  was stopped part way, such as `rm -rf target/debug/incremental`, so a Rust build stopped mid-link no longer leaves
+  the slot failing to link for every check after it. (#711)
+- The web page's header has a Server button. When the page comes from `agent-desk web on`, it opens the web server's
+  log, which follows new lines while it's open, and a Restart button. The "Restart the web server" notice gets the
+  same button, and the header shows the restart until the server answers again. A server from `agent-desk web run`
+  says it runs in a terminal instead. (#741)
+- A branch check whose tree differs from the branch's last passed check only in docs takes that check's result
+  without running `test`, and its log names the check it followed. Docs are `*.md` files and `docs/`, and the new
+  `docsPaths` key in `.agent-desk.json` adds more. (#760)
+- `agent-desk gpu --exclusive` waits while you play a game, then runs once the game exits, so a timed benchmark
+  doesn't take the card from your game or count its frames. It finds Wine and Proton games on the NVIDIA card, and any
+  game named in `gpu-games` in agent-desk's state folder. It says what it waits on, and `agent-desk gpu slots` shows
+  it. Shared calls don't wait for games. (#761)
+- Each sidebar on the web page's right, Runners, History, Chat, and GitHub, has an X at the right end of its head
+  that hides it, as its header button and its key do. (#772)
+- The web page's browser tab shows an agent-desk icon: three white columns on a blue square. (#798)
+- `agent-desk label delete <name>` removes a label from a project in the local store, so the new-issue form and the
+  label pickers stop offering it. It refuses while an issue or review still carries the label and names them. (#800)
+- A review's sidebar on the web page shows how long agents worked on it, such as `1h 12m over 3 runs`, counting the
+  agent runs on its issue and the fix runs on the review. (#801)
+- Pasting a picture, such as a screenshot, into a Markdown box on the web page uploads it into the desk's own pictures
+  and puts Markdown that shows it into your text, as GitHub's comment box does. It works in the New Issue form, in
+  comments, and in a description's Edit. (#802)
+- `agent-desk issue view` and `review view` end with a `Pictures:` section that lists the file of each picture the
+  item links to, and `--json pictures` prints the same list, so an agent can open the pictures in an issue. (#803)
+- The web server logs each failed command, refused or failed write, and failed card action to its journal, with the
+  command's exit code and the end of its stderr, and a failed action's toast says to run
+  `journalctl --user -u agent-desk-web`. (#814)
+- The web server logs a project it skips because its `.agent-desk.json` doesn't parse, a board or model table it
+  couldn't read, and a chore schedule config that doesn't parse, once for each new error. (#816)
+- Branch mode runs a project's agent, chore, and fix runs one at a time in one checkout, `../<repo>-agent-1`, instead
+  of side by side in the worktree pool. Set `"worktree": {"mode": "branch"}` in `.agent-desk.json`, or override it on
+  this machine with `agent-desk slots <owner/repo> worktree=branch` or the Worktrees and Branch switch in the Runners
+  sidebar. A waiting run's card says which unit holds the checkout, and branch checks keep their own worktrees.
+- A review's Files Changed tab has a Wrap Lines button. While it's on, a line wider than the panel wraps onto the next
+  row under its own text, so you can read it without scrolling sideways. It starts on, and the page remembers your
+  choice. (#835)
+- Pressing your avatar beside the web page's comment box opens a field for your name. Your posts' avatars show its
+  first letter in place of `Y`.
+
+### Changed
+
+- **Breaking**: The default issue label map names the shared security audit `audit-security`, its skill's name, in
+  place of `security-audit`. Run `agent-desk chores rename security-audit audit-security --all` to carry each
+  project's chore over to the new name with its schedule.
+- Switching to Auto shows "Auto mode is on." in its pop-up.
+- A branch's check waits for the run working the branch to end, so it no longer runs beside the run's own tests once
+  the head stands still for a minute. A run that wants its check sooner asks for it with
+  `agent-desk review checks <n> --watch`.
+- The `create-issue` skill writes titles the way you'd say the change to a teammate, guided by examples in place of a
+  list of rules. The `work-issue` skill titles reviews the same way.
+- The web page draws agent-desk's icon beside the comments and descriptions agent-desk posts itself, in place of a
+  lettered circle.
+- The web page's header writes the time in its Hold note, such as "Holding new runs since 06:09", on the same 24-hour
+  clock as the Updated stamp beside it.
+- The web page's tooltips and notes, the pane's messages, and `agent-desk --help` and its error messages say "every",
+  "each", "all", "none", "always", and "never" only where the count matters. The mode buttons' tooltips put a comma
+  before "in every project" or the project's name. (#715)
+- The five skills agents read, `close-parent`, `create-issue`, `discuss-idea`, `resource-report`, and `work-issue`,
+  are written in plainer words with shorter sentences, so the issues, comments, and reviews agents write read the same
+  way. Their steps and rules are unchanged. (#721)
+- The web page, the pane, and the CLI's help and errors read in plainer words. Card notes say who each wait is on,
+  such as `waiting for you to press Start` and `you pressed Start; waiting for a free agent slot`, and the GitHub
+  frame's backup row says `unpushed commits; agent-desk pushes once an hour`. (#722)
+- A merging card whose auto-fix waits in Manual reads `auto-fix waiting for you to press Start`, and one whose check
+  waits on Hold reads `check waiting for you to press Resume`, the way Queued cards say who they wait on. (#731)
+- `agent-desk shots` keeps review pictures up to 2560 pixels wide, twice the width it kept before, so a contact sheet
+  or side-by-side grid keeps its detail when you click it to zoom on the web page. (#758)
+- The dispatcher doesn't check a draft's commits on its own. `agent-desk review checks <n> --watch` on a draft asks for
+  a check of its newest commit, so an agent that commits three fixes in a row gets one check. A draft that becomes
+  ready gets a check of its head when it never had one, and ready reviews still get a check of each push. (#760)
+- A work run marks its review ready and ends once it's done committing, without waiting for the branch check. When
+  that check fails, the desk starts a fix run with the check's log, as it does when main breaks a review. (#776)
+- A work run tests only the test files or test names that cover its change, and leaves a whole crate's or package's
+  suite to the branch check. It runs a pre-push check such as `just prepush` once before it waits for the branch
+  check, instead of after each fix. (#777)
+- The web page's toasts color their left edge by tone: green when an action worked, such as creating an issue, red
+  when it failed or the server refused it, and blue for a notice, such as a new card that needs you or a copied
+  command. (#811)
+- The web server's journal also logs a failed mode, slot, runner, model, account, or API budget change, schedule
+  review step, pasted picture, and Chat turn's account or cost command. (#818)
+- Every headless run's prompt, including an issue run's, opens with the same note: nobody can answer a question during
+  the run, so where the agent would ask, it stops and says why in a comment on the issue or review it works.
+- In a project without `.github/pull_request_template.md`, an agent's review description follows its Summary with a
+  `## Changes` table, whose columns are File(s), Description, and Why, and then a `## Verification` section. Chore
+  runs lay out their reviews the same way. (#822)
+- Agent, chore, and fix runs take turns in a pool of kept worktrees for each project, `../<repo>-agent-<k>`, instead of
+  making a new worktree and copying the seeds for each run. A run clears what the last one left, checks its branch
+  out, and runs the setup, so the build tool rebuilds only what changed. `agent-desk start` prints the pooled worktree
+  it readies, `agent-desk worktree --pool <slug>` checks an older review's branch out to play it, and
+  `"worktree": {"pool": false}` keeps one worktree per issue.
+- `agent-desk sweep` also removes a worktree made by hand, such as one from `agent-desk worktree <slug>` or
+  `git worktree add`, once its `agent/*` branch's reviews have all merged or closed. It keeps one with uncommitted
+  changes, with commits that neither `origin` nor `main` holds, or on a branch that never had a review. (#834)
+- An issue's danger button in the web page's card panel reads Close Issue, with Confirm Close Issue as its confirm and
+  Close Issue for `c` in the `?` dialog, so it no longer shares a name with the panel's X.
+- A fix run, an `@agent` run on a review, and an issue run returning to its open review start the agent even when
+  `worktree.setup` fails on the review's branch, and hand it the setup's last 200 lines, so the desk can repair a branch
+  that stopped building after it merged its base. A run on a newly cut branch still stops. (#858)
+- The web page's Resources view gives the time of its last reading as `Updated 09:50 -0700`, the way the header gives
+  a board's, in place of "Read at 09:50:05 AM. Reads again every 10 seconds".
+- `agent-desk chores status`, the pane, and the web page list a project's chores by name. Two chores that fall due
+  at the same moment take turns by name too.
+- Start on a queued or waiting issue moves it up in Queued, ahead of the issues you haven't picked and behind the ones you have.
+- The `create-issue` skill writes titles that state one idea in words a reader follows without the code: no "so …"
+  clause, and code names in backticks or explained. The `work-issue` skill titles reviews by the same rules.
+
+### Fixed
+
+- In Manual, the web page shows Start on a review in the merge queue whose conflict fix waits for Start, so pressing
+  it starts the fix without `agent-desk fix <n>`. (#713)
+- In the web page's Detailed list, a card's labels stay visible beside a long note, which clips with an ellipsis
+  instead. (#736)
+- The chore timer accepts fractions in `chores.every`, `chores.gapHours`, and `chores.minFreeGB`, such as
+  `"every": {"audit": 0.5}`, and `2.0` days. Before, such a value made `agent-desk chores status` and `chores tick`
+  fail once the chore had run, so no chore of the project started. `agent-desk doctor` reports a value of those keys
+  or `chores.maxAuditIssues` that the timer can't use. (#751)
+- A branch or `main` push that Git LFS stops records Git LFS's reason, such as the object missing from the local
+  store, in place of git's closing `failed to push some refs` line. (#774)
+- A push that uploads Git LFS objects gets time to finish: its two-minute limit grows by a second for each 500 KB of
+  objects to send. (#774)
+- `agent-desk start` and `agent-desk worktree` make their worktree with the project's `env`, as headless runs and
+  branch checks do, so a project that sets `GIT_LFS_SKIP_SMUDGE=1` doesn't copy its LFS files into the worktree. (#775)
+- A fix runs on a review whose worktree holds only untracked files, such as screenshots its work run left there. When
+  a fix doesn't start because the worktree has changes to tracked files, a merge in progress, or a process working in
+  it, it says why on the review. A fix cancelled or stopped at its time limit mid-merge aborts the merge, so later
+  fixes don't stop on it. (#786)
+- A looping or counted chore stops its queue when a run times out, is stopped, or is lost, as it does when a run
+  fails. Before, the queue stayed, and the chore's next timer run started the loop again. (#790)
+- `agent-desk resume`, and a Resume button left on the web page after the mode changed elsewhere, act only while the
+  desk is on Hold. In Auto or Manual they leave the mode and the picks as they are, and `agent-desk resume` says the
+  desk isn't on Hold and exits 1. Before, Resume in Manual moved every project to Auto and dropped every pick. (#792)
+- `agent-desk shots` no longer locks the store for half a minute while it deletes old pictures, so saving an issue,
+  posting a comment, or recording a run's result while an agent uploads screenshots no longer fails with
+  `database is locked`. (#810)
+- A run's result, its session, and Start's move of an issue up the start order try again for about 30 seconds when
+  another writer holds the store. Before, they gave up after one try, which left a run without its model, cost,
+  minutes, or review. A write that still fails says so in one line on stderr. (#815)
+- The `work-issue` skill tells agents to wait on a long run with a shell loop in the foreground instead of `Monitor`,
+  which headless runs forbid. (#820)
+- A comment box's Send to Agent sits beside Comment at the right, and both stay at the right when the row wraps under
+  an issue's close choice. (#827)
+- Markdown tables on the web page keep short words such as section numbers whole instead of breaking them a letter per
+  line, and a table too wide for its panel scrolls sideways. (#833)
+- A section number such as `#5.2` in a description or comment stays text instead of linking to issue #5. (#833)
+- In a narrow detail panel, the sidebar's Labels heading and first label line up with the Project and Status sections
+  beside them, and Delete Issue starts its own line at the end of the sidebar. (#851)
+- A card row in the web page's Compact list hides a label that doesn't fit, instead of showing a cut piece of it such
+  as `enha` or a colored sliver.
+- Resume on the web page's All tab names the mode the projects come back in, in its pop-up and its tooltip, only when
+  they all share it. When their modes before Hold differ, it says "Back to the modes before Hold." in place of
+  "Auto mode is on."
+- On the web page, a header that grows or shrinks, as it does when you press Hold, leaves the card list where it was
+  instead of scrolling it under a group's heading. (#856)
+- `/agent-desk:resource-report` checks which temp folders are in use with one pass over `/proc`, and deletes a group the
+  user names with one command, so freeing a thousand folders takes seconds instead of running past the Bash tool's
+  time limit. (#866)
+- An issue's Agent Log tab shows the run working on a review's feedback in a pooled worktree, in place of the run that
+  opened the review. (#868)
+
+## [0.3.1] - 2026-12-01
+
+### Added
+
+- The web page's account popover has a Claude model dropdown beside the runner dropdown. Fable, Opus, Sonnet, or Haiku
+  replaces the model of every Claude run in the project, and **Use project default** goes back to each run kind's model
+  from `models`. (#692)
+- The web page's History column highlights the row whose issue or review the panel shows, the way the list
+  highlights the selected card. (#696)
+- `agent-desk gpu status` shows who held the GPU and for how long: under the waits, the time each checkout held its
+  slots, with its share and the part held exclusive, and a summary by project with the time each project's calls
+  queued behind each other's. `--hours <n>` sets the window and `--json` prints both tables as data. (#698)
+- `worktree.prune` in `.agent-desk.json` names a command that deletes stale build output from the seeds. It runs in
+  the main checkout after `sync.run` and in each branch check's worktree after the test. (#699)
+- At startup the dispatcher's log names each seed of 10 GB or more on a filesystem that can't share blocks between
+  copies, with its size and how many times the desk copied it in the last day. (#699)
+- A branch check's log ends with the seconds each step took. (#699)
+
+### Changed
+
+- Branch checks run in one kept worktree per check slot under `~/.cache/agent-desk/checks/`, which each check resets
+  to its head and clears of everything but the seeds, so the build reuses its output and no seed is copied. Each
+  slot keeps its own copy of the seeds on disk. (#699)
+- Seed copies share blocks with the main checkout's seed on filesystems that can, such as btrfs and XFS. (#699)
+- `agent-desk project rename` moves the project's kept branch-check worktrees to the new name and repairs git's
+  record of each, so the next check reuses its build output instead of copying the seeds again. (#701)
+- `agent-desk project remove` deletes the project's kept branch-check worktrees and prunes git's record of each. (#701)
+- The web page's Claude model dropdown names the model a project's agents run on without an override, as in
+  **Use project default (Opus)**, and on All when every Claude Code project agrees. (#704)
+
+### Fixed
+
+- Running chores appear in the web page's Working section as soon as they start. (#686)
+- An agent run or branch check that starts while a build in the main checkout rewrites a seed, such as cargo's
+  `target`, gets its worktree: the seed copy copies again when `cp` refuses to hard-link a reused inode, and after
+  three passes that keep meeting the build's files it goes without them instead of failing the run. (#694)
+
 ## [0.3.0] - 2026-11-24
 
 ### Added
@@ -1182,7 +1593,11 @@ of its own.
 
 - A run that claims an issue takes `needs-design` off it. (#36)
 
-[Unreleased]: https://github.com/erjand/agent-desk/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/erjand/agent-desk/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/erjand/agent-desk/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/erjand/agent-desk/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/erjand/agent-desk/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/erjand/agent-desk/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/erjand/agent-desk/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/erjand/agent-desk/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/erjand/agent-desk/compare/v0.2.2...v0.2.3

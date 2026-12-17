@@ -14,8 +14,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import store  # noqa: E402
+from busy_case import hold_write_lock  # noqa: E402
 import store_cli  # noqa: E402
 
 REPO = "org/game"
@@ -46,6 +48,34 @@ class StoreCase(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             status = store_cli.main(list(argv))
         return status, out.getvalue().strip(), err.getvalue().strip()
+
+
+class RetryBusyTest(StoreCase):
+    """`store.retry_busy` tries a write again while another connection holds the write lock."""
+
+    def test_a_write_waits_out_the_lock_and_lands_once_it_is_released(self):
+        waits = hold_write_lock(self, self.store, release_after=2)
+        number = store.retry_busy(lambda: self.store.create(REPO, "issue", "Late"))
+        self.assertEqual((waits, self.store.item(REPO, number)["title"]), ([1, 2], "Late"))
+
+    def test_a_lock_held_through_every_wait_raises_the_last_busy_error(self):
+        waits = hold_write_lock(self, self.store)
+        with self.assertRaises(sqlite3.OperationalError) as raised:
+            store.retry_busy(lambda: self.store.create(REPO, "issue", "Never"))
+        self.assertTrue(store.busy(raised.exception))
+        self.assertEqual(waits, [1, 2, 4])
+
+    def test_any_other_error_raises_at_once(self):
+        waits = hold_write_lock(self, self.store, release_after=1)
+
+        def broken():
+            raise sqlite3.OperationalError("no such table: nothing")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            store.retry_busy(broken)
+        with self.assertRaises(store.StoreError):
+            store.retry_busy(lambda: self.store.item(REPO, 99))
+        self.assertEqual(waits, [])
 
 
 class StateFolderTest(unittest.TestCase):
@@ -530,6 +560,31 @@ class ItemsTest(StoreCase):
         self.assertEqual(numbers(search="100%"), [two])
         self.assertEqual(numbers(search="1_0"), [])
         self.assertEqual(numbers(limit=1), [two])
+
+    def test_a_search_looks_where_its_in_words_say(self):
+        title = self.store.create(REPO, "issue", "Merge queue stalls", body="It waits.")
+        body = self.store.create(REPO, "issue", "Stalled reviews", body="The merge queue waits.")
+        self.store.create(REPO, "issue", "Merge the docs", body="No queue here.")
+
+        def numbers(search):
+            return [item["number"] for item in self.store.items(REPO, "issue", search=search)]
+
+        for search, found in {"merge queue": [body, title], "merge queue in:title,body": [body, title],
+                              "merge queue in:body,title": [body, title], "merge queue in:title": [title],
+                              "merge queue in:body": [body], "in:title merge queue": [title],
+                              "merge in:title queue": [title], "merge queue in:title in:body": [body, title],
+                              "merge queue IN:Title": [title]}.items():
+            with self.subTest(search=search):
+                self.assertEqual(numbers(search), found)
+
+    def test_a_search_keeps_text_that_only_resembles_an_in_word(self):
+        texts = ("serial:web", "lib/merges.py:24", "in:titles", "in:comments", "plugin:title", "`in:title`",
+                 "in:title,body,", "in: title")
+        issues = {text: self.store.create(REPO, "issue", f"About {text} here") for text in texts}
+        self.store.create(REPO, "issue", "serial, web, lib/merges.py, titles, comments, and plugin")
+        for text, number in issues.items():
+            with self.subTest(text=text):
+                self.assertEqual([one["number"] for one in self.store.items(REPO, "issue", search=text)], [number])
 
 
 class ReviewsTest(StoreCase):

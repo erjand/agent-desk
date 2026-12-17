@@ -2,7 +2,7 @@
 // module and no Node module, so the pane and the web server share it.
 import type { Row } from '../types'
 import type { Check, Host, Pr, Project } from './board.ts'
-import { type ListMove, type OrderMove, prName } from './moves.ts'
+import { issueNumber, listSection, type ListMove, type OrderMove, prName } from './moves.ts'
 import { DESK, DISPATCH, FAILURES, HOLD, parsed, run } from './run.ts'
 
 // The ids of failed runs the person dismissed, kept across sessions in the host's store; the newest MAX_DISMISSED of
@@ -12,18 +12,20 @@ const MAX_DISMISSED = 200
 
 // A visible footer says where it came from. The comment reaches the agent through the store's to_agent flag.
 const FOOTER = '\n\n<sub>Posted from the agent-desk inbox</sub>'
-const FIX_BODY = 'This PR has merge conflicts with main. Merge main into the branch, resolve the '
-  + `conflicts, rerun the tests, and commit.${FOOTER}`
 // How long a row's note may run.
 const NOTE_CHARS = 120
-// The ends of a check that fail a PR's head. A `merge` check that failed found conflicts with main, which the PR's
-// `mergeable` says, and no failed test.
+// The ends of a check that fail a PR's head. A `merge` check that failed found conflicts with its base, which the
+// PR's `mergeable` says, and no failed test.
 const FAILED_CHECKS = new Set(['failed', 'timed-out', 'lost'])
 
-/** A PR's failed checks, each with its name, its log when it has one, and the base it merged when it names one. */
-function failedChecks(checks: Check[] = []): { name: string; log?: string; against: string }[] {
+/**
+ * A PR's failed checks, each with its name, its log when it has one, the base it merged when it names one, and how
+ * often it ran out of time when no test failed.
+ */
+function failedChecks(checks: Check[] = []): { name: string; log?: string; against: string; timeouts?: number }[] {
   return checks.filter(check => FAILED_CHECKS.has(check.status) && check.name !== 'merge')
-    .map(check => ({ name: check.name, ...(check.log ? { log: check.log } : {}), against: mergedWith(check) }))
+    .map(check => ({ name: check.name, ...(check.log ? { log: check.log } : {}), against: mergedWith(check),
+      ...(check.timeouts ? { timeouts: check.timeouts } : {}) }))
 }
 
 /** The base a check merged, such as ` merged with main at 01840f3`, or nothing when the check names none. */
@@ -36,35 +38,54 @@ export function checksPassed(checks: Check[] = []): boolean {
   return checks.length > 0 && checks.every(check => check.status === 'passed')
 }
 
-// Each failed check's lines, read once: a check's log doesn't change once it ends.
+// What each mode of lib/failures.py printed for a failed check's log, read once: the log doesn't change once the check
+// ends.
 const failures = new Map<string, string[]>()
 
 /**
- * The lines of a failed check's log that say what failed, as lib/failures.py log picks them, without the scratch
- * worktree's paths; none when it can't read the log, which a later refresh tries again.
+ * The lines of a failed check's log that say what failed, without the scratch worktree's paths, as lib/failures.py
+ * picks them: `log` gives all of them in the log's order, and `first` the one a row quotes. None when it can't read the
+ * log, which a later refresh tries again.
  */
-async function failureOf(host: Host, project: Project, log: string): Promise<string[]> {
-  const known = failures.get(log)
+async function failureOf(host: Host, project: Project, mode: 'log' | 'first', log: string): Promise<string[]> {
+  const key = `${mode} ${log}`
+  const known = failures.get(key)
   if (known !== undefined) {
     return known
   }
-  const out = await run(host, project, ['bash', '-c', `exec python3 -B ${FAILURES} log "$1"`, '_', log])
+  const out = await run(host, project, ['bash', '-c', `exec python3 -B ${FAILURES} ${mode} "$1"`, '_', log])
   if (out === null) {
     return []
   }
   const lines = out.split('\n').filter(line => line.trim() !== '')
-  failures.set(log, lines)
+  failures.set(key, lines)
   return lines
 }
 
-/** A failing PR's note: its first failed check and that check's first error, by file name; undefined when none fail. */
+/** Whether a PR's failed checks each reached their time limit before any test failed. */
+export function ranOutOfTime(checks: Check[] = []): boolean {
+  return checks.length > 0 && checks.every(check => (check.timeouts ?? 0) > 0)
+}
+
+/** How often a check ran out of time, such as `ran out of time twice`, as lib/failures.py's ran_out words it. */
+function ranOut(timeouts: number): string {
+  return `ran out of time ${timeouts === 1 ? 'once' : timeouts === 2 ? 'twice' : `${timeouts} times`}`
+}
+
+/**
+ * A failing PR's note: its first failed check and the line of its log that names the first failed test, or else its
+ * first error, by file name; or how often the check ran out of time when no test failed. Undefined when none fail.
+ */
 export async function failingNote(host: Host, project: Project, pr: Pick<Pr, 'checks'>): Promise<string | undefined> {
   const [first] = failedChecks(pr.checks)
   if (first === undefined) {
     return undefined
   }
-  const [error] = first.log === undefined ? [] : await failureOf(host, project, first.log)
-  const note = `${first.name} failed${first.against}${error ? `: ${error.replace(/^\S*\//, '')}` : ''}`
+  if (first.timeouts !== undefined) {
+    return `${first.name} ${ranOut(first.timeouts)} with no failed test${first.against && `,${first.against}`}`
+  }
+  const [error] = first.log === undefined ? [] : await failureOf(host, project, 'first', first.log)
+  const note = `${first.name} failed${first.against}${error ? `: ${error.trim().replace(/^\S*\//, '')}` : ''}`
   return note.length > NOTE_CHARS ? `${note.slice(0, NOTE_CHARS - 1)}…` : note
 }
 
@@ -183,6 +204,11 @@ export function queuedName(row: Pick<Row, 'number' | 'issue' | 'pr' | 'title' | 
   return row.pr ? prName(row) : `#${row.number}`
 }
 
+/** What Retry's messages call a failed run: its workflow and title, or on a review's row, `agent` and the title. */
+export function retriedName(row: Pick<Row, 'run' | 'note' | 'title'>): string {
+  return `${row.run === undefined ? 'agent' : row.note}: ${row.title}`
+}
+
 /**
  * Starts a stopped issue's agent again: reruns its newest failed or cancelled agent run as Retry does, or without one,
  * asks for a fresh start of the issue, as Agent-Ready does. Neither picks the issue, so in Manual the run waits in
@@ -190,11 +216,11 @@ export function queuedName(row: Pick<Row, 'number' | 'issue' | 'pr' | 'title' | 
  * benchmark limit. False when agent-desk couldn't.
  */
 export async function restartIssue(host: Host, project: Project,
-  row: Pick<Row, 'number' | 'rerun' | 'labels'>): Promise<boolean> {
+  row: Pick<Row, 'number' | 'issue' | 'rerun' | 'labels'>): Promise<boolean> {
   if (row.rerun !== undefined) {
     return retryRun(host, project, row.rerun)
   }
-  return (await run(host, project, ['bash', '-c', START_AGENT, '_', String(row.number ?? ''),
+  return (await run(host, project, ['bash', '-c', START_AGENT, '_', String(issueNumber(row) ?? ''),
     row.labels?.includes('benchmark') ? '--benchmark' : ''])) !== null
 }
 
@@ -264,7 +290,7 @@ export async function sortStartOrder(host: Host, project: Project, repo?: string
 }
 
 /** What the desk says when the store refused to sort a project's start order. */
-export const SORT_FAILURE = 'Couldn\'t sort the start order; the list shows the store\'s order.'
+export const SORT_FAILURE = 'Couldn\'t sort the start order. The list shows the store\'s order.'
 
 /**
  * Moves an issue in its project's list order, the order of Open, Blocked, Needs Design, Backlog, and Ideas, right above
@@ -274,6 +300,28 @@ export const SORT_FAILURE = 'Couldn\'t sort the start order; the list shows the 
 export async function moveInListOrder(host: Host, project: Project, issue: number, to: ListMove): Promise<boolean> {
   const move = 'before' in to ? ['--before', String(to.before)] : ['--after', String(to.after)]
   return (await desk(host, project, ['list', 'order', String(issue), ...move])) !== null
+}
+
+/**
+ * Moves a queued review right before or right after another in its project's merge queue; false when the queue refused,
+ * as for a review that merged since the board's read.
+ */
+export async function moveInMerges(host: Host, project: Project, pr: number, to: ListMove): Promise<boolean> {
+  const move = 'before' in to ? `--before ${to.before}` : `--after ${to.after}`
+  return (await run(host, project, ['bash', '-c', `exec "${DESK}" merges move ${pr} ${move}`],
+    project.main ?? project.root)) !== null
+}
+
+/** Moves a list section's row beside another: a review in the merge queue, or an issue in the list order. */
+export function moveBeside(host: Host, project: Project, row: Row, to: ListMove): Promise<boolean> {
+  return (listSection(row) === 'merging' ? moveInMerges : moveInListOrder)(host, project, row.number ?? 0, to)
+}
+
+/** What the desk says when a move beside another row failed. */
+export function moveFailure(row: Row): string {
+  return listSection(row) === 'merging'
+    ? `Couldn't move #${row.number} in the merge queue: it may have merged or left the queue.`
+    : listOrderFailure(row.number ?? 0)
 }
 
 /** What the desk says when a move in the list order failed. */
@@ -291,7 +339,7 @@ export async function sortListOrder(host: Host, project: Project, issues: number
 
 /** What the desk says when the store refused to sort a section's issues. */
 export function listSortFailure(section: string): string {
-  return `Couldn't sort ${section}; the list shows the store's order.`
+  return `Couldn't sort ${section}. The list shows the store's order.`
 }
 
 /** Takes idea off an issue in Ideas, which moves it to Open; false when agent-desk couldn't. */
@@ -374,36 +422,41 @@ export async function closeReview(host: Host, project: Project, pr: number): Pro
 
 /** What the desk says after Merge on a PR, which the queue took or couldn't. */
 export function queuedNote(row: Pick<Row, 'number' | 'issue'>, done: boolean): string {
-  return done ? `Queued ${prName(row)} to merge; it merges once its checks pass against the main it lands on.`
+  return done ? `Queued ${prName(row)} to merge. It merges once its checks pass when merged with main.`
     : `Couldn't queue ${prName(row)} to merge.`
 }
 
 /**
- * Sends an agent back to an agent branch's PR to merge main and fix it: to resolve its conflicts, and to make its
- * failed checks pass, quoting their errors. The comment goes to the agent, so the dispatcher asks for its run. False
- * when agent-desk can't comment.
+ * Sends an agent back to an agent branch's PR to merge its base and fix it: to resolve its conflicts, and to make
+ * its failed checks pass, quoting their errors. The comment goes to the agent, so the dispatcher asks for its run.
+ * False when agent-desk can't comment.
  */
 export async function askToFix(host: Host, project: Project, pr: number): Promise<boolean> {
-  const view = parsed<Pick<Pr, 'mergeable' | 'checks'>>(await run(host, project,
-    ['bash', '-c', `exec "${DESK}" review view "$1" --json mergeable,checks`, '_', String(pr)]))
+  const view = parsed<Pick<Pr, 'baseRefName' | 'mergeable' | 'checks'>>(await run(host, project,
+    ['bash', '-c', `exec "${DESK}" review view "$1" --json baseRefName,mergeable,checks`, '_', String(pr)]))
   const body = await fixBody(host, project, view)
   return (await desk(host, project, ['review', 'comment', String(pr), '--to-agent', '--body-file', '-'], body))
     !== null
 }
 
-/** The comment that sends an agent back to fix a PR: for its conflicts alone, or for its failed checks' errors. */
-export async function fixBody(host: Host, project: Project, pr: Pick<Pr, 'mergeable' | 'checks'> | null):
-  Promise<string> {
+/**
+ * The comment that sends an agent back to fix a PR: for its conflicts alone, or for its failed checks' errors. It names
+ * the PR's base, or main when the PR couldn't be read.
+ */
+export async function fixBody(host: Host, project: Project,
+  pr: Pick<Pr, 'baseRefName' | 'mergeable' | 'checks'> | null): Promise<string> {
+  const base = pr?.baseRefName ?? 'main'
   const failed = failedChecks(pr?.checks)
   if (failed.length === 0) {
-    return FIX_BODY
+    return `This PR has merge conflicts with ${base}. Merge ${base} into the branch, resolve the conflicts, rerun the `
+      + `tests, and commit.${FOOTER}`
   }
   const logs = [...new Set(failed.flatMap(one => one.log === undefined ? [] : [one.log]))]
-  const errors = [...new Set((await Promise.all(logs.map(log => failureOf(host, project, log)))).flat())]
+  const errors = [...new Set((await Promise.all(logs.map(log => failureOf(host, project, 'log', log)))).flat())]
   const quoted = errors.length > 0 ? `:\n\n\`\`\`\n${errors.join('\n')}\n\`\`\`` : '.'
   const conflicts = pr?.mergeable === 'CONFLICTING'
   return `This PR's ${[...new Set(failed.map(one => one.name))].join(', ')} checks fail${quoted}\n\n`
-    + `${conflicts ? 'It also has merge conflicts with main. ' : ''}Merge main into the branch`
+    + `${conflicts ? `It also has merge conflicts with ${base}. ` : ''}Merge ${base} into the branch`
     + `${conflicts ? ', resolve the conflicts' : ''}, fix the failures, rerun the tests, and commit.${FOOTER}`
 }
 

@@ -22,7 +22,7 @@ const GIB = 1024 ** 3
 export type Run = (argv: string[]) => Promise<string | null>
 
 /** How much a unit or an app uses: memory and swap in bytes, CPU time in seconds; null where systemd tracks none. */
-export type Usage = { memory: number | null; swap: number | null; cpu: number | null }
+type Usage = { memory: number | null; swap: number | null; cpu: number | null }
 
 /**
  * A running run's memory claim, as lib/memory.py's `claims` command reads it, in bytes: what it claimed at start, what

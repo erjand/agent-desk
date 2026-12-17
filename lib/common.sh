@@ -2,6 +2,10 @@
 # Shared by every agent-desk command: where the project's main checkout is, its repository, and its config.
 # Sourced, never run.
 
+# Bash turns `set -e` off inside $(...) unless this is set, so a function called there would go on past a failed read
+# with an empty value. A command whose failure is an answer needs `|| true` or an `if` there too.
+shopt -s inherit_errexit
+
 desk_lib=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC2034 # The scripts that source this file read it.
 desk_root=$(dirname "$desk_lib")
@@ -73,15 +77,64 @@ desk_worktree() {
 
 # Makes a run's worktree with worktree.sh from the main checkout: desk_make_worktree <slug> <base>. When that fails, it
 # sets desk_worktree_failed to the clause naming the step that failed, such as "the worktree setup, `just build`,
-# failed", for the run's comment, and returns worktree.sh's status.
+# failed", for the run's comment, and returns worktree.sh's status. With desk_setup_may_fail set, a failed setup on a
+# branch that existed before keeps the worktree and returns 0, with the clause in desk_setup_failed and the setup's
+# last lines in the file desk_setup_output names.
 desk_make_worktree() {
     local failure status=0
     failure=$(mktemp)
-    (cd "$main" && AGENT_DESK_SETUP_FAILURE=$failure "$desk_lib/worktree.sh" "$@") 8>&- || status=$?
-    desk_worktree_failed=$(cat "$failure")
+    desk_setup_output=
+    if [[ -n ${desk_setup_may_fail:-} ]]; then
+        desk_setup_output=$(mktemp)
+    fi
+    (cd "$main" && AGENT_DESK_SETUP_FAILURE=$failure AGENT_DESK_SETUP_OUTPUT=$desk_setup_output \
+        AGENT_DESK_SETUP_MAY_FAIL=${desk_setup_may_fail:-} "$desk_lib/worktree.sh" "$@") 8>&- || status=$?
+    if ((status)); then
+        desk_worktree_failed=$(cat "$failure")
+        desk_worktree_failed=${desk_worktree_failed:-agent-desk failed to make the worktree}
+    else
+        desk_setup_failed=$(cat "$failure")
+    fi
     rm -f "$failure"
-    desk_worktree_failed=${desk_worktree_failed:-agent-desk failed to make the worktree}
+    if [[ -z ${desk_setup_failed:-} && -n $desk_setup_output ]]; then
+        rm -f "$desk_setup_output"
+        desk_setup_output=
+    fi
     return "$status"
+}
+
+# Runs the config's worktree.setup in a worktree: desk_setup <dest> <setup>. Its output reaches the run log as it comes,
+# and when it fails, its last 200 lines go to the file desk_setup_output names, when it names one, in the run's temp
+# folder, for the prompt of a run that starts after a failed setup. The setup writes to a file and not a pipe, so a
+# build server it leaves running can't keep the run waiting. Returns the setup's status.
+desk_setup() {
+    local full pid status=0
+    full=$(mktemp)
+    (cd "$1" && exec bash -c "$2") >"$full" 2>&1 </dev/null &
+    pid=$!
+    tail -n +1 -s 0.2 -f --pid="$pid" "$full" || true
+    wait "$pid" || status=$?
+    if ((status)) && [[ -n ${desk_setup_output:-} ]]; then
+        tail -n 200 "$full" >"$desk_setup_output"
+    fi
+    rm -f "$full"
+    return "$status"
+}
+
+# The prompt's paragraph for a run that starts after its worktree setup failed, with the setup's last lines, or
+# nothing when the setup passed or didn't run.
+desk_setup_note() {
+    [[ -n ${desk_setup_failed:-} ]] || return 0
+    cat <<EOF
+Before you started, $desk_setup_failed in this directory, so the branch most likely doesn't build as it stands, as
+when a merge of its base that git finished without conflicts left code the two sides changed out of step. Make the
+setup pass again as part of your work, keeping both the branch's change and what its base changed, and run it again
+to check. These are the last lines of the setup's output, also kept in \`$desk_setup_output\`:
+
+<setup-output>
+$(cat "$desk_setup_output" 2>/dev/null)
+</setup-output>
+EOF
 }
 
 # How a note points at the log of the run posting it: the command that prints the journal of the unit the dispatcher
@@ -114,6 +167,31 @@ desk_note() {
 desk_leave_state() {
     if [[ $(desk_store issue view "$1" --json status | jq -r .status) == "$2" ]]; then
         desk_store issue edit "$1" --status open >/dev/null
+    fi
+}
+
+# The status `agent-desk issue view` and `review view` exit with for an item the store doesn't have, MISSING in
+# lib/store_cli.py.
+desk_missing=4
+
+# An issue's workflow state in the local store, or nothing for an issue the store doesn't have. Returns the read's
+# status when it fails, so a caller can tell a failed read from a missing issue: desk_issue_status <n>.
+desk_issue_status() {
+    local found status=0
+    found=$(desk_store issue view "$1" --json status) || status=$?
+    ((status != desk_missing)) || return 0
+    ((status == 0)) || return "$status"
+    jq -r .status <<<"$found"
+}
+
+# Moves an issue from in-progress back to open when its work ends with no review to show for it. An issue its branch's
+# open review still holds stays in progress, and so does one whose reviews can't be read: desk_free_issue <n>.
+desk_free_issue() {
+    local review
+    if ! review=$(desk_open_review "agent/issue-$1"); then
+        echo "agent-desk: couldn't read the reviews of agent/issue-$1, so #$1 stays in progress." >&2
+    elif [[ -z $review ]]; then
+        desk_leave_state "$1" in-progress
     fi
 }
 
@@ -296,7 +374,7 @@ desk_runner_flags() {
 
 desk_takeover_note() {
     if [[ $desk_runner != claude ]]; then
-        echo "The ${desk_local_provider:+Local }Codex session ID is in the run log."
+        echo "The ${desk_local_provider:+Local }Codex session ID is in the run log. It works in \`$1\`."
     else
         echo "To take over, run \`claude --resume $2\` in \`$1\`${3:-}."
     fi
@@ -342,13 +420,32 @@ desk_run() {
         python3 -B "$desk_lib/agent_run.py" "$stream" codex "${args[@]}" "$prompt" </dev/null)
 }
 
+# The opener of every headless run's prompt: desk_unattended [issue|review <number>]. Nobody can answer the agent
+# during a run, so it stops where it would ask and says why, in a comment on the issue or review the arguments name. A
+# chore names no issue or review, and its prompt says after the opener where its skill reports.
+desk_unattended() {
+    local opener="You run unattended, so nobody can answer a question during this run. Where you would ask, stop and \
+say why"
+    if (($# == 2)); then
+        # shellcheck disable=SC2016 # The backticks are Markdown for the prompt, not command substitution.
+        printf '%s in a comment on %s #%s, with `agent-desk %s comment %s --body-file <file>`.' \
+            "$opener" "$1" "$2" "$1" "$2"
+    else
+        printf '%s.' "$opener"
+    fi
+}
+
+# The prompt that runs one of agent-desk's skills on an issue: desk_skill_prompt <skill> <issue>. Claude Code expands a
+# slash command only at the very start of a prompt, so the opener follows the command there and leads with Codex.
 desk_skill_prompt() {
-    local skill=$1 issue=$2
+    local skill=$1 issue=$2 opener
+    opener=$(desk_unattended issue "$issue")
     if [[ $desk_runner != claude ]]; then
+        printf '%s\n\n' "$opener"
         printf 'Read and follow %s/inbox/skills/%s/SKILL.md for issue #%s.\n' "$desk_root" "$skill" "$issue"
         printf "Use the installed agent-desk command for the project's store and keep the main checkout untouched.\n"
     else
-        printf '/agent-desk:%s %s\n' "$skill" "$issue"
+        printf '/agent-desk:%s %s\n\n%s\n' "$skill" "$issue" "$opener"
     fi
 }
 
@@ -396,11 +493,16 @@ desk_agent_run() {
 }
 
 # The Claude model and effort for a run, as lib/models.py picks them from agent-desk's defaults and the project's
-# models config: desk_model_flags agent <labels> | chore <skill> | fix. Leaves the flags in desk_model_args and the
-# choice in desk_model and desk_effort, and says what it chose in the run's log.
+# models config: desk_model_flags agent <labels> | chore <skill> | fix. The model override the web page's account
+# popover saves for the project, read when the run starts, replaces the model of every kind. Leaves the flags in
+# desk_model_args and the choice in desk_model and desk_effort, and says what it chose in the run's log.
 desk_model_flags() {
-    local model effort unset="the user's own setting"
-    { read -r model; read -r effort; } < <(python3 -B "$desk_lib/models.py" "$main/.agent-desk.json" "$@")
+    local model effort override='' unset="the user's own setting"
+    if [[ -n ${GH_REPO:-} ]]; then
+        override=$(python3 -B "$desk_lib/hold.py" issue-model "$GH_REPO" 2>/dev/null) || override=
+    fi
+    { read -r model; read -r effort; } < <(python3 -B "$desk_lib/models.py" "$main/.agent-desk.json" \
+        ${override:+--model "$override"} "$@")
     # shellcheck disable=SC2034 # The scripts that source this file read them.
     desk_model=$model
     # shellcheck disable=SC2034
@@ -408,7 +510,7 @@ desk_model_flags() {
     desk_model_args=()
     [[ -n $model ]] && desk_model_args+=(--model "$model")
     [[ -n $effort ]] && desk_model_args+=(--effort "$effort")
-    echo "Model: ${model:-$unset}; effort: ${effort:-$unset}."
+    echo "Model: ${model:-$unset}${override:+ (project override)}; effort: ${effort:-$unset}."
 }
 
 # Holds a run until the machine has the memory for it, then watches how much memory it uses: desk_memory_start <kind>
@@ -507,25 +609,66 @@ desk_teardown() {
     return 0
 }
 
+# Why a worktree may hold uncommitted changes, or nothing when git shows it has none: desk_uncommitted <dest> [<git
+# status option>...]. A failed read counts as a reason, so nothing is deleted on a guess.
+desk_uncommitted() {
+    local dest=$1 found
+    shift
+    if ! found=$(git -C "$dest" status --porcelain "$@" 2>/dev/null); then
+        desk_unread "$dest" status --porcelain "$@"
+    elif [[ -n $found ]]; then
+        echo "it has uncommitted changes"
+    fi
+}
+
+# The reason to keep a worktree where a git command failed, with git's error on the lines after it: desk_unread <dest>
+# <git argument>.... It runs the command again for the error.
+desk_unread() {
+    local dest=$1
+    shift
+    echo "git can't read its changes"
+    # shellcheck disable=SC2069 # Only git's error is wanted, so its output goes nowhere.
+    git -C "$dest" "$@" 2>&1 >/dev/null || true
+}
+
+# Prints what happened to a worktree and the reason, then the lines of git's error that follow the reason's first line,
+# as desk_unread gives them: desk_say_why <what> <reason>.
+desk_say_why() {
+    echo "$1: ${2%%$'\n'*}."
+    [[ $2 != *$'\n'* ]] || echo "${2#*$'\n'}"
+}
+
 # Removes an agent worktree and its local branch: desk_remove_worktree <dest> <branch> [<base>]. Keeps both when a
-# process works in the worktree or it holds uncommitted changes. Keeps the local branch when it holds commits that
-# neither origin nor the local <base> branch holds, so a branch never pushed keeps its only copy while its worktree
-# goes, and worktree.sh checks the branch out again for a later run. Returns 0 when the worktree is gone.
+# process works in the worktree, it holds uncommitted changes, or git can't read its changes. Keeps the local branch
+# when it holds commits that neither origin nor the local <base> branch holds, so a branch never pushed keeps its only
+# copy while its worktree goes, and a later run checks the branch out again. A worktree of the pool (lib/pool.sh) stays
+# for the pool's next run with no branch checked out, and stays as it is while another run or an interactive session
+# holds it. Returns 0 when the worktree is gone or back in the pool.
 desk_remove_worktree() {
-    local dest=$1 branch=$2 base=${3:-}
+    local dest=$1 branch=$2 base=${3:-} slot why
     local where="origin${3:+ or $3}"
     if [[ -d $dest ]]; then
         if desk_in_use "$dest"; then
             echo "Kept $dest: a process is working in it: $desk_in_use_by."
             return 1
-        elif [[ -n $(git -C "$dest" status --porcelain) ]]; then
-            echo "Kept $dest: it has uncommitted changes."
+        elif slot=$(desk_pool_slot_of "$dest"); then
+            # A subshell takes the lock of a worktree another run may hold, and leaves the run's own lock alone.
+            if [[ ${desk_pool_slot:-} == "$slot" ]]; then
+                desk_pool_unpark "$dest" "$branch" || return 1
+            else
+                (desk_pool_held "$slot" && { echo "Kept $dest: an interactive session holds it."; exit 1; }
+                    desk_pool_lock "$slot" || { echo "Kept $dest: a run holds it."; exit 1; }
+                    desk_pool_unpark "$dest" "$branch") || return 1
+            fi
+        elif why=$(desk_uncommitted "$dest") && [[ -n $why ]]; then
+            desk_say_why "Kept $dest" "$why"
             return 1
+        else
+            desk_teardown "$dest"
+            # The checks above found the worktree clean, so --force removes only files the teardown left.
+            git -C "$main" worktree remove --force "$dest" || return 1
+            echo "Removed $dest."
         fi
-        desk_teardown "$dest"
-        # The checks above found the worktree clean, so --force removes only files the teardown left.
-        git -C "$main" worktree remove --force "$dest" || return 1
-        echo "Removed $dest."
     fi
     if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then
         if desk_unsaved "refs/heads/$branch" "$base"; then
@@ -596,6 +739,8 @@ desk_away() {
         echo "the screen is locked"
     fi
 }
+
+source "$desk_lib/pool.sh"
 
 # agent-desk install sources the helpers alone, before the project has a config.
 [[ -n ${DESK_HELPERS_ONLY:-} ]] && return 0

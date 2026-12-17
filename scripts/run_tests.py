@@ -14,6 +14,10 @@ part doesn't start last.
 Before the parts start, the script writes current bytecode for lib/, which the tests import and run as scripts under
 `python3 -B`, so no part compiles lib/ from source. A module that doesn't compile fails in the tests that load it.
 
+Each part runs with TMPDIR set to a new folder of its own inside the temp folder, named after its module, which the
+script removes when the part ends. A part that leaves anything in it fails with an error naming the entries and the
+part's test class, since each test should remove what it makes.
+
 A module whose parts all pass prints one line with its test count and the time its parts took. A part that fails or
 errors prints unittest's whole output, with each `FAIL:` or `ERROR:` line and its traceback, so lib/failures.py names
 the failed tests from a branch check's log. The run ends with unittest's own summary, the total count of tests run and
@@ -26,8 +30,10 @@ import compileall
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -100,12 +106,19 @@ def parts(start, names):
     return work
 
 
-def run_part(start, tests):
-    """Runs a part's tests and returns its output, its exit status, and its time in seconds."""
+def run_part(start, name, tests):
+    """Runs a part's tests in a temp folder of their own and returns its output, its exit status, its time in seconds,
+    and the entries the tests left in the folder, which goes when the part ends."""
     began = time.monotonic()
-    done = subprocess.run([sys.executable, "-B", "-m", "unittest", *tests], cwd=start, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    return done.stdout, done.returncode, time.monotonic() - began
+    folder = tempfile.mkdtemp(prefix=f"{name}.")
+    try:
+        done = subprocess.run([sys.executable, "-B", "-m", "unittest", *tests], cwd=start, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              env={**os.environ, "TMPDIR": folder})
+        left = sorted(os.listdir(folder))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return done.stdout, done.returncode, time.monotonic() - began, left
 
 
 def tally(output, status):
@@ -168,15 +181,21 @@ def run_tests_main(argv):
 
     total, counts = 0, dict.fromkeys(COUNTS, 0)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        runs = {pool.submit(run_part, start, tests): name for name, tests in work}
+        runs = {pool.submit(run_part, start, name, tests): (name, tests) for name, tests in work}
         for run in as_completed(runs):
-            name, module = runs[run], modules[runs[run]]
-            output, status, seconds = run.result()
+            name, tests = runs[run]
+            module = modules[name]
+            output, status, seconds, left = run.result()
             ran, part_counts = tally(output, status)
-            module.add(ran, part_counts, seconds)
             if failed(part_counts):
                 print(f"\n{name} failed: {ran} test{plural(ran)} in {seconds:.1f}s, exit status {status}", flush=True)
                 print(output.rstrip("\n") + "\n", flush=True)
+            if left:
+                part_counts["errors"] += 1
+                entries = "entry" if len(left) == 1 else "entries"
+                print(f"\nERROR: {tests[0].rpartition('.')[0] or name} left {len(left)} {entries} in its temp folder, "
+                      f"which its tests should remove when they end: {', '.join(left)}\n", flush=True)
+            module.add(ran, part_counts, seconds)
             if not module.left:
                 total += module.ran
                 for key in COUNTS:

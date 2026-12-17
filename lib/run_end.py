@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 
+import chore_repeat
 import store
 from agent_run import STOPPED
 from run_units import AGENT_DESK
@@ -63,7 +64,8 @@ def stopped(desk, environ, release=release_issue, report=report_pr):
     run on an issue that failed, was cancelled, or timed out first hands the issue back, while it still holds its
     target, so a run the release starts again waits for it. A discussion of an idea that ended so says how on the
     issue, and leaves its state alone. A cancelled or timed-out run on a PR, as a fix or an agent sent back to a PR
-    that works no issue, says so on the PR.
+    that works no issue, says so on the PR. A chore run that didn't succeed ends its chore's queue, since one killed
+    for its time limit or by a stop never reaches the line in run-chore.sh that would.
     """
     run = int(environ["AGENT_DESK_RUN"])
     ending, exit_code = outcome(environ.get("SERVICE_RESULT"), environ.get("EXIT_CODE"), environ.get("EXIT_STATUS"))
@@ -77,6 +79,8 @@ def stopped(desk, environ, release=release_issue, report=report_pr):
             release(row["target"].removeprefix("idea-"), ending, row["unit"], environ, discussion=True)
         elif row["kind"] in ("agent", "fix") and ending in ("cancelled", "timed-out"):
             report(desk, row["project"], row["target"].removeprefix("pr-"), row["kind"], row["unit"])
+        elif row["kind"] == "chore" and ending != "succeeded":
+            chore_repeat.drop(row["project"], row["target"])
     finally:
         desk.run_ended(run, ending, exit_code)
     return ending

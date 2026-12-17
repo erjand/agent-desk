@@ -167,8 +167,8 @@ class DeleteCommandTest(DeleteCase):
         status, out, err = self.cli("issue", "delete", str(number))
         self.assertEqual((status, err), (0, ""))
         self.assertEqual(out, f"Would delete #{number} \"Mistake\" with 1 comment, the label bug, and the link blocked by "
-                              f"#{blocker}, cancelling 1 waiting agent request. Nothing brings it back, and its number "
-                              "is never used again. Run it again with --yes to delete it.")
+                              f"#{blocker}, cancelling 1 waiting agent request. You can't undo this, and its number "
+                              "won't be used again. Run the command again with --yes to delete it.")
         self.assertEqual(self.store.last_event(), last)
 
     def test_the_command_names_a_duplicate_link_in_either_direction(self):
@@ -186,7 +186,7 @@ class DeleteCommandTest(DeleteCase):
                          (0, f"Deleted #{number} \"Mistake\" with 0 comments.", ""))
         self.assertEqual(hold.status()["picked"], [f"{REPO}#{other}"])
         status, out, err = self.cli("issue", "view", str(number))
-        self.assertEqual((status, out), (1, ""))
+        self.assertEqual((status, out), (4, ""))
         self.assertIn(f"has no issue #{number}", err)
         _, out, _ = self.cli("issue", "list", "--state", "all", "--json", "number")
         self.assertEqual(json.loads(out), [{"number": other}])

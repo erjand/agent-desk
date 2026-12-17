@@ -28,5 +28,5 @@ export async function codeDigest(root: string): Promise<string | null> {
 
 /** The header's notice when the checkout's modules differ from those the server started with, or null. */
 export function codeNotice(started: string | null, now: string | null): string | null {
-  return started !== null && now !== null && started !== now ? 'Restart the web server.' : null
+  return started !== null && now !== null && started !== now ? 'Restart the web server to load the new code.' : null
 }

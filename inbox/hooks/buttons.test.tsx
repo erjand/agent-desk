@@ -132,6 +132,40 @@ test('Retry asks to confirm, then asks the dispatcher for the failed run again a
   await back.unmount()
 })
 
+test('Retry on a review whose agent run failed asks for that run again and moves the review to Queued, and puts it back '
+  + 'when the dispatcher refuses', async ($, on) => {
+  const row: Row = { key: 'pr-77', text: 'review  Hang the lamps  (agent run failed)', number: 77, pr: true, issue: 76,
+    title: 'Hang the lamps', state: 'review', note: 'agent run failed', rerun: -8, log: 'journalctl --user -u u8',
+    actions: ['open', 'log', 'merge', 'retry'] }
+  const reset = seed(on, { ...BOARD, needs: [row] })
+  let exitCode = 0
+  const asked: string[][] = []
+  on('process.run', (_, e) => {
+    asked.push([...e.argv])
+    return { value: { exitCode, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('clock.now', () => ({ value: 0 }))
+  const press = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await ui.press({ key: 'retry-pr-77' })
+    await ui.press({ key: 'confirm-pr-77' })
+    await ui.unmount()
+    return $.ui.mount({ ...PANE, surface: 'terminal' })
+  }
+  const after = await press()
+  expect(asked).toContainEqual(['bash', '-c', `exec python3 -B ${DISPATCH} again "$1"`, '_', '8'])
+  expect(await after.find({ key: 'retry-pr-77' })).toBeUndefined()
+  expect(await after.find({ key: 'open-rerun-pr-77' })).toBeDefined()
+  await after.unmount()
+
+  exitCode = 1
+  reset()
+  const back = await press()
+  expect(await back.find({ key: 'retry-pr-77' })).toBeDefined()
+  expect(await back.find({ key: 'open-rerun-pr-77' })).toBeUndefined()
+  await back.unmount()
+})
+
 test('the pane leaves Close to the web page, and keeps an issue\'s other buttons', async ($, on) => {
   seed(on)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -189,7 +223,7 @@ test('Run starts a chore and shows it starting before any refresh', async ($, on
   await ui.press({ key: 'run-chore-untested-one' })
   // The test session reads no .agent-desk.json, so the chore runs under the name the table shows.
   expect(commands).toEqual([['bash', '-c', `exec "${DESK}" request chore "$1"`, '_', 'untested-one']])
-  expect(await ui.find({ type: 'Text', text: /Started untested-one/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Queued untested-one/ })).toBeDefined()
   await ui.unmount()
 
   // The stand-in above bypasses the kit's state, which is what redraws a reader, so a fresh mount reads the board.
@@ -254,17 +288,17 @@ test('Continue asks to confirm, then moves the stopped issue to Queued before an
 
 test('Start asks to confirm, then picks a fresh start that Retry or Restart left in Queued, and a picked one starts on '
   + 'Resume', async ($, on) => {
-  const waits: Row = { key: 'rerun-1297', text: 'Bake the lightmaps  (waits for Start)', number: 1297,
-    title: 'Bake the lightmaps', note: 'waits for Start', request: 33, url: 'https://example.test/1297', pick: 1297,
+  const waits: Row = { key: 'rerun-1297', text: 'Bake the lightmaps  (waiting for you to press Start)', number: 1297,
+    title: 'Bake the lightmaps', note: 'waiting for you to press Start', request: 33, url: 'https://example.test/1297', pick: 1297,
     actions: ['open', 'start', 'cancel'] }
-  const picked: Row = { key: 'queued-1298', text: 'Light the bakery  (starts on Resume)', number: 1298,
-    title: 'Light the bakery', note: 'starts on Resume', url: 'https://example.test/1298', actions: ['open'] }
-  // A row back to its PR and a chore's row wait for Start by their requests.
-  const back: Row = { key: 'rerun-1299', text: 'Fix the oven  (back to its PR; waits for Start)', number: 1300,
-    issue: 1299, pr: true, title: 'Fix the oven', note: 'back to its PR; waits for Start', request: 35,
+  const picked: Row = { key: 'queued-1298', text: 'Light the bakery  (starts when you press Resume)', number: 1298,
+    title: 'Light the bakery', note: 'starts when you press Resume', url: 'https://example.test/1298', actions: ['open'] }
+  // A row going back to its PR and a chore's row wait for Start by their requests.
+  const back: Row = { key: 'rerun-1299', text: 'Fix the oven  (going back to its PR; waiting for you to press Start)', number: 1300,
+    issue: 1299, pr: true, title: 'Fix the oven', note: 'going back to its PR; waiting for you to press Start', request: 35,
     starts: [34, 35], url: 'https://example.test/1300', actions: ['open', 'start', 'cancel'] }
-  const chore: Row = { key: 'request-36', text: 'chore: audit  (waits for Start)', title: 'chore: audit',
-    note: 'waits for Start', request: 36, starts: [36], actions: ['start', 'cancel'] }
+  const chore: Row = { key: 'request-36', text: 'chore: audit  (waiting for you to press Start)', title: 'chore: audit',
+    note: 'waiting for you to press Start', request: 36, starts: [36], actions: ['start', 'cancel'] }
   seed(on, { ...BOARD, queued: [waits, picked, back, chore] })
   const asked: string[][] = []
   on('process.run', (_, e) => {
@@ -273,7 +307,7 @@ test('Start asks to confirm, then picks a fresh start that Retry or Restart left
   })
   on('clock.now', () => ({ value: 0 }))
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Light the bakery {2}\(starts on Resume\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Light the bakery {2}\(starts when you press Resume\)/ })).toBeDefined()
   expect(await ui.find({ key: 'start-queued-1298' })).toBeUndefined()
   await ui.press({ key: 'start-rerun-1297' })
   expect(asked.some(argv => argv[2]?.includes(HOLD))).toBe(false)
@@ -390,8 +424,8 @@ test('Move to Backlog asks to confirm, then moves an Open issue to the top of Ba
 
 test('Unpick asks to confirm, then drops a picked issue\'s pick and shows Start, or puts the row back when its run '
   + 'claimed the issue', async ($, on) => {
-  const picked: Row = { key: 'queued-47', text: 'Pave the trail  (picked; waits for a free agent slot)', number: 47,
-    title: 'Pave the trail', note: 'picked; waits for a free agent slot', unpicked: 'waits for Start',
+  const picked: Row = { key: 'queued-47', text: 'Pave the trail  (you pressed Start; waiting for a free agent slot)', number: 47,
+    title: 'Pave the trail', note: 'you pressed Start; waiting for a free agent slot', unpicked: 'waiting for you to press Start',
     url: 'https://example.test/47', actions: ['open', 'unpick', 'to-open'] }
   const restore = seed(on, { ...BOARD, queued: [picked] })
   const unpick = ['bash', '-c', `exec python3 -B ${HOLD} unpick "$1"`, '_', '47']
@@ -411,7 +445,7 @@ test('Unpick asks to confirm, then drops a picked issue\'s pick and shows Start,
   await ui.press({ key: 'confirm-queued-47' })
   expect(asked).toContainEqual(unpick)
   expect(await ui.find({ key: 'unpick-queued-47' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /Pave the trail {2}\(waits for Start\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Pave the trail {2}\(waiting for you to press Start\)/ })).toBeDefined()
   // Start, once confirmed, picks the issue again.
   await ui.press({ key: 'start-queued-47' })
   await ui.press({ key: 'confirm-queued-47' })
@@ -602,8 +636,8 @@ test('Designed, Cancel run, and Resume ask to confirm: the first press and Cance
   + 'command', async ($, on) => {
   const designing: Row = { key: 'decide-19', text: 'Windows builds', number: 19, url: 'https://example.test/19',
     actions: ['open', 'designed'] }
-  const waits: Row = { key: 'rerun-1297', text: 'Bake the lightmaps  (waits for Start)', number: 1297,
-    title: 'Bake the lightmaps', note: 'waits for Start', request: 33, url: 'https://example.test/1297',
+  const waits: Row = { key: 'rerun-1297', text: 'Bake the lightmaps  (waiting for you to press Start)', number: 1297,
+    title: 'Bake the lightmaps', note: 'waiting for you to press Start', request: 33, url: 'https://example.test/1297',
     actions: ['open', 'cancel'] }
   const held: Row = { key: 'blocked-50', text: 'Switch the GPS clock  (on hold)', number: 50,
     url: 'https://example.test/50', actions: ['open', 'unpause'] }
@@ -755,7 +789,7 @@ test('a list section\'s heading shows Sort with two or more issues, which asks t
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await again.press({ key: 'sort-Blocked' })
   await again.press({ key: 'confirm-sort-Blocked' })
-  expect(await again.find({ type: 'Text', text: /Couldn't sort Blocked; the list shows the store's order/ })).toBeDefined()
+  expect(await again.find({ type: 'Text', text: /Couldn't sort Blocked. The list shows the store's order/ })).toBeDefined()
   expect(await again.find({ key: 'unblock-blocked-50' })).toBeDefined()
   await again.unmount()
 })

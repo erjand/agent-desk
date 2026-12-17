@@ -2,6 +2,7 @@
 // streams over the page's event stream. Each message carries the selected card, and a marker shows where that changed
 // between messages. Stop ends a reply in progress, and Clear Chat, after a confirm, starts a new session.
 import { html } from './vendor/preact-htm.js'
+import { SideClose } from './app-parts.js'
 import { deskOf, draw, post, ui } from './app-state.js'
 
 // How near the bottom, in pixels, the log counts as at the bottom, where a streaming reply keeps it.
@@ -125,11 +126,12 @@ export function Chat({ card }) {
         : html`<button type="button" class="small" title="Forget this conversation and start a new session"
           disabled=${c.items.length === 0 && c.session === null} onClick=${() => { c.confirmClear = true; draw() }}>
           Clear Chat</button>`}
+      <${SideClose} side="chat" />
     </div>
     <div class="chat-log" role="log" onScroll=${event => onChatScroll(event.currentTarget)}>
-      ${rows.length === 0 ? html`<p class="muted chat-empty">Ask Claude Code about the desk: its issues, reviews, runs,
-        merge queue, or this machine. It reads the desk's live state, acts on what you ask, and asks you first before
-        anything it can't undo.</p>`
+      ${rows.length === 0 ? html`<p class="muted chat-empty">Ask Claude Code about the desk's issues, reviews, runs,
+        and merge queue, or about this machine. It reads the desk's live state and acts on what you ask. It checks with
+        you before it does anything it can't undo.</p>`
         : rows.map((row, at) => html`<${ChatRow} key=${at} row=${row} />`)}
       ${c.running && rows.at(-1)?.role !== 'claude' ? html`<p class="chat-waiting">Claude is working…</p>` : null}
     </div>

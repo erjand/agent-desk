@@ -6,9 +6,11 @@ import compileall
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,6 +34,21 @@ DESK_KEY = "sk-ant-made-up-for-tests-KEYS"
 
 def git(*args, cwd):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def fail_store_read(fakes, command):
+    """Makes every `agent-desk` store command that starts with `command` fail as one on a locked database does, through
+    a stand-in for python3 in the `fakes` folder on PATH. Every other command runs."""
+    fake = fakes / "python3"
+    fake.write_text(f'#!/bin/bash\nif [[ "$* " == *"/store_cli.py {command} "* ]]; then\n'
+                    '    echo "agent-desk: database is locked" >&2\n    exit 1\nfi\n'
+                    f'exec "{sys.executable}" "$@"\n')
+    fake.chmod(0o755)
+
+
+def damage_index(folder):
+    """Overwrites a worktree's index file with zeros, so `git status` fails there."""
+    Path(git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=folder)).write_bytes(bytes(200))
 
 
 class Desk(unittest.TestCase):
@@ -95,14 +112,47 @@ class Desk(unittest.TestCase):
                          "GH_REPO": REPO, "XDG_STATE_HOME": str(root / "state"),
                          "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
                          "HOME": str(self.home), "AGENT_DESK_RUN": "1", "AGENT_DESK_UNIT": UNIT, "DESK": str(DESK),
-                         **identity})
+                         # The tests from before the worktree pool expect a worktree for each branch; test_pool.py
+                         # turns the pool on.
+                         "AGENT_DESK_POOL": "0", **identity})
         self.database = root / "state" / "agent-desk" / "desk.sqlite"
         self.store = store.Store(self.database)
         self.addCleanup(self.store.close)
 
+    def unattended(self, *target):
+        """The opener lib/common.sh's desk_unattended gives a run's prompt, for the issue or review `target` names.
+        Sourcing common.sh needs a project, so it runs in the test's main checkout with the test's environment."""
+        return subprocess.run(["bash", "-c", f'source "{LIB}/common.sh"; desk_unattended "$@"', "-", *map(str, target)],
+                              cwd=self.main, env=self.env, check=True, capture_output=True, text=True).stdout
+
     def run_lib(self, script, *args, **env):
         return subprocess.run(["bash", str(LIB / script), *args], cwd=self.main, env={**self.env, **env},
                               capture_output=True, text=True, timeout=60)
+
+    def stop_lib(self, script, *args, **env):
+        """Runs a script until its agent works, then stops it as systemd stops a cancelled unit, with SIGTERM to each of
+        its processes. Checks that the script ends by that signal, which systemd counts as a cancelled run where it
+        counts an exit with 143 as a failed one, and that it ended its memory watch."""
+        tmp, started = self.root / "run-tmp", self.root / "started"
+        tmp.mkdir()
+        run = subprocess.Popen(["bash", str(LIB / script), *args], cwd=self.main, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, start_new_session=True,
+                               env={**self.env, "TMPDIR": str(tmp), "FAKE_AGENT": f'touch "{started}"; sleep 60', **env})
+        self.addCleanup(lambda: run.poll() is None and os.killpg(run.pid, signal.SIGKILL))
+        deadline = time.monotonic() + 30
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(started.exists(), "the agent never started")
+        watch = subprocess.run(["pgrep", "-g", str(run.pid), "-af", "memory.py sample"], capture_output=True,
+                               text=True).stdout.split()
+        self.assertTrue(watch, "the run has no memory watch")
+        peak = Path(watch[-1])
+        self.assertTrue(peak.exists())
+        os.killpg(run.pid, signal.SIGTERM)
+        self.assertEqual(run.wait(timeout=30), -signal.SIGTERM)
+        # The end of the watch removes the file that holds the run's peak.
+        self.assertFalse(peak.exists())
+        self.assertFalse(Path(f"/proc/{watch[0]}").exists())
 
     def issue(self, title="Work", labels=(), status="in-progress"):
         number = self.store.create(REPO, "issue", title, labels=labels)
@@ -130,6 +180,17 @@ class Desk(unittest.TestCase):
 
     def claude_args(self):
         return self.claude_log.read_text().splitlines() if self.claude_log.exists() else []
+
+    def claude_prompt(self):
+        """The prompt claude got, which the stand-in logged one line at a time before the session's flag."""
+        args = self.claude_args()
+        end = next(at for at, arg in enumerate(args) if arg in ("--session-id", "--resume"))
+        return "\n".join(args[args.index("-p") + 1:end])
+
+    def codex_prompt(self, args):
+        """The prompt codex got, the lines after `--` and any session it resumes, from the stand-in's log."""
+        start = args.index("--") + 1
+        return "\n".join(args[start + (args[start - 2] == "resume"):])
 
     def codex_fake(self, *events):
         fake = self.root / "fakes" / "codex"
@@ -195,6 +256,23 @@ class Desk(unittest.TestCase):
 
 
 class WorkIssueTest(Desk):
+    def test_the_projects_model_override_replaces_the_label_model_and_keeps_the_effort(self):
+        config_path = self.main / ".agent-desk.json"
+        config_path.write_text(json.dumps({**json.loads(config_path.read_text()),
+                                           "models": {"labels": {"small": {"model": "haiku", "effort": "low"}}}}))
+        hold = self.database.with_name("hold.json")
+        for saved, model in (({}, "haiku"), ({REPO: "fable", "other/repo": "sonnet"}, "fable")):
+            with self.subTest(saved=saved):
+                hold.write_text(json.dumps({"state": "running", "issueModels": saved}))
+                issue = self.issue(labels=["small"])
+                result = self.run_lib("work-issue.sh", str(issue))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = self.claude_args()
+                self.assertEqual(args[args.index("--model") + 1], model)
+                self.assertEqual(args[args.index("--effort") + 1], "low")
+                override = " (project override)" if saved else ""
+                self.assertIn(f"Model: {model}{override}; effort: low.", result.stdout)
+
     def test_a_first_run_posts_the_session_and_the_review_the_agent_opened(self):
         issue = self.issue(labels=["enhancement"])
         # The run reads only local branches, so it starts with origin out of reach.
@@ -206,6 +284,8 @@ class WorkIssueTest(Desk):
         args = self.claude_args()
         self.assertEqual(args[0], str(dest))
         self.assertEqual(args[1:3], ["-p", f"/agent-desk:work-issue {issue}"])
+        # Claude Code expands the slash command only at the start of the prompt, so the opener follows it.
+        self.assertEqual(self.claude_prompt(), f"/agent-desk:work-issue {issue}\n\n{self.unattended('issue', issue)}")
         session = args[args.index("--session-id") + 1]
         review = issue + 1
         log = f" (log: `journalctl --user -u {UNIT}`)"
@@ -250,8 +330,9 @@ class WorkIssueTest(Desk):
         args = self.codex_log.read_text().splitlines()
         prefix = [str(dest), "exec", *options, "--json"]
         self.assertEqual(args[:len(prefix) + 1], [*prefix, "--"])
-        self.assertIn(f"Work issue #{issue}.", args[len(prefix) + 1])
-        self.assertIn("inbox/skills/work-issue/SKILL.md", args[len(prefix) + 1])
+        handoff = self.codex_prompt(args)
+        self.assertTrue(handoff.startswith(f"{self.unattended('issue', issue)}\n\nWork issue #{issue}. "), handoff)
+        self.assertIn("inbox/skills/work-issue/SKILL.md", handoff)
         resume_options = "--oss --local-provider ollama --model=example:24b " if runner == "local" else ""
         self.assertIn(f"codex resume {resume_options}{SESSION}", result.stdout)
         self.assertIn("→ Shell: just test", result.stdout)
@@ -270,7 +351,10 @@ class WorkIssueTest(Desk):
         self.assertEqual(result.returncode, 0, result.stderr)
         resumed = self.codex_log.read_text().splitlines()
         self.assertEqual(resumed[:len(prefix) + 3], [*prefix, "resume", "--", SESSION])
-        self.assertIn("takes up the same session", " ".join(resumed))
+        handoff = self.codex_prompt(resumed)
+        self.assertTrue(handoff.startswith(f"{self.unattended('issue', issue)}\n\nWork issue #{issue}. "), handoff)
+        self.assertEqual(handoff.count("You run unattended"), 1)
+        self.assertIn("takes up the same session", handoff)
         self.assertEqual(self.store.run(1)["start"], "resumed")
         self.assertEqual(len(transcript.read_text().splitlines()), len(events) * 2)
 
@@ -330,6 +414,38 @@ class WorkIssueTest(Desk):
         self.assertFalse(self.worktree(f"issue-{issue}").exists())
         self.assertIn(f"Deleted agent/issue-{issue} on origin.", result.stdout)
         self.assertFalse(self.origin_has(f"agent/issue-{issue}"))
+
+    def check_an_unread_review(self, agent="", status="in-progress", code=0, **env):
+        """Runs an agent that commits, opens a review, and then runs `agent`, with the read of the branch's open review
+        failing once it's done. The issue keeps `status`, its worktree, and its branch. Returns the issue's notes."""
+        issue = self.issue()
+        branch = f"agent/issue-{issue}"
+        fail_store_read(self.root / "fakes", f"review list --head {branch} --state open --json number,isDraft")
+        opened = f'{PUSH} && "$DESK" review create --branch {branch} --title Work --draft --fixes {issue}'
+        result = self.run_lib("work-issue.sh", str(issue),
+                              FAKE_AGENT=opened + (f" && {agent.format(issue=issue)}" if agent else ""), **env)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertIn(f"agent-desk couldn't read the reviews of `{branch}`.", result.stderr)
+        self.assertEqual(self.item(issue)["status"], status)
+        self.assertTrue(self.worktree(f"issue-{issue}").is_dir())
+        self.assertEqual(git("branch", "--show-current", cwd=self.worktree(f"issue-{issue}")), branch)
+        self.assertTrue(self.origin_has(branch))
+        return issue, self.notes(issue)
+
+    def test_a_run_whose_review_cant_be_read_keeps_the_issue_and_its_worktree(self):
+        issue, notes = self.check_an_unread_review()
+        self.assertEqual(notes[-1], ("desk", f"The agent stopped, and agent-desk couldn't read the reviews of "
+                                             f"`agent/issue-{issue}`, so the issue stays in progress and keeps its "
+                                             f"worktree (log: `journalctl --user -u {UNIT}`).{SIGNED}"))
+
+    def test_a_run_that_stops_for_a_decision_keeps_its_worktree_when_its_review_cant_be_read(self):
+        _, notes = self.check_an_unread_review('"$DESK" issue edit {issue} --status needs-design', "needs-design")
+        self.assertEqual(len(notes), 1)
+
+    def test_a_run_that_stops_early_says_when_its_review_cant_be_read(self):
+        issue, notes = self.check_an_unread_review(code=75, **self.stopped_early("just bench"))
+        self.assertIn(f"so the run stopped it. agent-desk couldn't read the reviews of `agent/issue-{issue}`, and the "
+                      "next run on the issue takes up the same session", notes[-1][1])
 
     def test_a_serial_issue_whose_slot_is_held_waits_without_an_agent(self):
         holder = self.issue(labels=["serial"])
@@ -419,8 +535,10 @@ class WorkIssueTest(Desk):
         args = self.claude_args()
         self.assertEqual(args[args.index("--resume") + 1], SESSION)
         self.assertNotIn("--session-id", args)
-        # The prompt says what the skill says: work reaches the review by a commit, with no push and no PR.
-        prompt = args[args.index("-p") + 1]
+        # The prompt says what the skill says: work reaches the review by a commit, with no push and no PR. The review
+        # asked for the run, so the opener names it.
+        prompt = self.claude_prompt()
+        self.assertTrue(prompt.startswith(f"{self.unattended('review', review)}\n\nagent-desk stopped your last run"))
         self.assertIn("since your last commit", prompt)
         self.assertIn("open or update the draft review", prompt)
         self.assertNotIn("push", prompt)
@@ -478,7 +596,8 @@ class WorkIssueTest(Desk):
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.claude_args()
         self.assertEqual(args[args.index("--resume") + 1], SESSION)
-        prompt = args[args.index("-p") + 1]
+        prompt = self.claude_prompt()
+        self.assertTrue(prompt.startswith(f"{self.unattended('issue', issue)}\n\nagent-desk stopped your last run"))
         self.assertIn("you ended your turn while ``just bench `x` `` still ran, so the run stopped it", prompt)
         self.assertIn("Run it again in the foreground, and don't end your turn until it returns", prompt)
         self.assertIn("carry on with the /agent-desk:work-issue skill", prompt)
@@ -537,6 +656,8 @@ class CloseParentTest(Desk):
         args = self.claude_args()
         self.assertEqual(args[0], str(tree))
         self.assertEqual(args[1:3], ["-p", f"/agent-desk:close-parent {parent}"])
+        opener = self.unattended("issue", parent)
+        self.assertEqual(self.claude_prompt(), f"/agent-desk:close-parent {parent}\n\n{opener}")
         session = args[args.index("--session-id") + 1]
         status, head = seen.read_text().splitlines()
         self.assertEqual(json.loads(status), {"status": "in-progress"})
@@ -563,7 +684,9 @@ class CloseParentTest(Desk):
         result = self.run_lib("work-issue.sh", str(parent), EVENT="issues", AGENT_DESK_ISSUE_RUNNER="codex",
                               FAKE_AGENT=agent, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"/inbox/skills/close-parent/SKILL.md for issue #{parent}", self.codex_log.read_text())
+        prompt = self.codex_prompt(self.codex_log.read_text().splitlines())
+        self.assertTrue(prompt.startswith(f"{self.unattended('issue', parent)}\n\nRead and follow "), prompt)
+        self.assertIn(f"/inbox/skills/close-parent/SKILL.md for issue #{parent}", prompt)
         self.assertEqual(self.item(parent)["status"], "closed")
         self.assertEqual(self.claude_args(), [])
 
@@ -613,6 +736,18 @@ class CloseParentTest(Desk):
                     f"run stopped it (log: `journalctl --user -u {UNIT}`). It neither closed this issue nor asked for "
                     f"a decision. Label the issue agent-ready to check it again.{SIGNED}"))
 
+    def test_a_stopped_check_ends_by_sigterm_and_removes_its_worktree(self):
+        parent = self.parent()
+        self.stop_lib("work-issue.sh", str(parent), EVENT="issues")
+        tree = self.tree(parent)
+        self.assertEqual(self.claude_args()[0], str(tree))
+        self.assertFalse(tree.exists())
+        self.assertNotIn(str(tree), git("worktree", "list", cwd=self.main))
+        # The exit handler says how the run ended, and moves the issue back to open.
+        self.assertEqual(len(self.notes(parent)), 1)
+        self.assertEqual(self.item(parent)["status"], "in-progress")
+
+
 class DiscussIdeaTest(Desk):
     def idea_tree(self, number):
         return self.root / "cache" / "agent-desk" / "ideas" / "o__r" / str(number)
@@ -629,7 +764,9 @@ class DiscussIdeaTest(Desk):
         discuss("codex", **env)
         args = self.codex_log.read_text().splitlines()
         self.assertEqual(args[4], "--")
-        self.assertIn(f"/inbox/skills/discuss-idea/SKILL.md for issue #{idea}", args[5])
+        prompt = self.codex_prompt(args)
+        self.assertTrue(prompt.startswith(f"{self.unattended('issue', idea)}\n\nRead and follow "), prompt)
+        self.assertIn(f"/inbox/skills/discuss-idea/SKILL.md for issue #{idea}", prompt)
         discuss("codex", **env)
         self.assertEqual(self.codex_log.read_text().splitlines()[4:7], ["resume", "--", SESSION])
         discuss("claude")
@@ -651,6 +788,7 @@ class DiscussIdeaTest(Desk):
         args = self.claude_args()
         self.assertEqual(args[0], str(tree))
         self.assertEqual(args[1:3], ["-p", f"/agent-desk:discuss-idea {idea}"])
+        self.assertEqual(self.claude_prompt(), f"/agent-desk:discuss-idea {idea}\n\n{self.unattended('issue', idea)}")
         session = args[args.index("--session-id") + 1]
         self.assertEqual(seen.read_text().strip(), "HEAD")
         log = f" (log: `journalctl --user -u {UNIT}`)"
@@ -713,6 +851,18 @@ class DiscussIdeaTest(Desk):
         self.assertFalse(self.idea_tree(idea).exists())
         self.assertEqual(self.item(idea)["status"], "open")
 
+    def test_a_stopped_discussion_ends_by_sigterm_and_removes_its_worktree(self):
+        idea = self.issue(labels=["idea"], status="open")
+        self.stop_lib("discuss-idea.sh", str(idea))
+        tree = self.idea_tree(idea)
+        self.assertEqual(self.claude_args()[0], str(tree))
+        self.assertFalse(tree.exists())
+        self.assertNotIn(str(tree), git("worktree", "list", cwd=self.main))
+        # The exit handler says how the run ended.
+        self.assertEqual(len(self.notes(idea)), 1)
+        self.assertEqual(self.item(idea)["status"], "open")
+
+
 class WorkPrTest(Desk):
     BRANCH = "agent/chore-audit-20261111-1200"
 
@@ -721,9 +871,19 @@ class WorkPrTest(Desk):
         env = self.codex_fake()
         result = self.run_lib("work-pr.sh", str(review), REQUEST="Merge main", AGENT_DESK_ISSUE_RUNNER="codex", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("<request>\nMerge main\n</request>", self.codex_log.read_text())
+        prompt = self.codex_prompt(self.codex_log.read_text().splitlines())
+        opener = self.unattended("review", review)
+        self.assertTrue(prompt.startswith(f"{opener}\n\nA chore run of the audit skill"), prompt)
+        self.assertIn("<request>\nMerge main\n</request>", prompt)
         self.assertIn("Codex session ID is in the run log", self.notes(review)[0][1])
         self.assertEqual(self.claude_args(), [])
+
+    def test_a_chore_follow_up_takes_the_projects_model_override(self):
+        self.database.with_name("hold.json").write_text(json.dumps({"issueModels": {REPO: "sonnet"}}))
+        result = self.run_lib("work-pr.sh", str(self.review(self.BRANCH)), REQUEST="Merge main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.claude_args()
+        self.assertEqual(args[args.index("--model") + 1:args.index("--model") + 4], ["sonnet", "--effort", "high"])
 
     def test_a_run_posts_its_session_and_outcome_on_the_review(self):
         review = self.review(self.BRANCH)
@@ -733,8 +893,10 @@ class WorkPrTest(Desk):
         dest = self.worktree("chore-audit-20261111-1200")
         args = self.claude_args()
         self.assertEqual(args[0], str(dest))
-        prompt = "\n".join(args[2:args.index("--permission-mode")])
-        self.assertIn(f"A chore run of the audit skill opened review #{review}", prompt)
+        prompt = self.claude_prompt()
+        opener = self.unattended("review", review)
+        self.assertTrue(prompt.startswith(f"{opener}\n\nA chore run of the audit skill opened "
+                                          f"review #{review}"), prompt)
         self.assertIn("<request>\n@agent Merge main\n</request>", prompt)
         self.assertIn(f"`agent-desk review view {review}`", prompt)
         self.assertIn("`git diff main...HEAD`", prompt)

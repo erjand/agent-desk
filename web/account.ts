@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 
+import { logFailed } from './log.ts'
 import { childEnv, DESK_HOME } from './state.ts'
 import type { Loop } from './state.ts'
 
@@ -20,7 +21,7 @@ export const MAX_KEY = 512
  * null before one was set, whether the budget holds new runs, the key: whether one is set and its last four
  * characters, or null, and when the server read it, in seconds since the epoch.
  */
-export type Account = { account: 'subscription' | 'api'; spent: number; budget: { on: boolean; dollars: number } | null
+type Account = { account: 'subscription' | 'api'; spent: number; budget: { on: boolean; dollars: number } | null
   held: boolean; key: { set: boolean; ending: string | null }; readAt: number }
 
 let reading: Account | null = null
@@ -55,12 +56,20 @@ export function accountOf(text: string): Omit<Account, 'readAt'> | null {
 
 /**
  * Runs lib/account.py with `args`, and `stdin` on its standard input, and gives its exit status, output, and error
- * output. The arguments never hold the key.
+ * output. A failure logs an entry to the journal, which holds no key: the arguments never hold it, and the script never
+ * writes it to its error output.
  */
 function runAccount(args: string[], stdin?: string): Promise<{ ok: boolean; out: string; err: string }> {
   return new Promise(resolve => {
-    const child = execFile('python3', ['-B', ACCOUNT, ...args], { env: childEnv(), timeout: ACCOUNT_MS },
-      (error, out, err) => resolve({ ok: !error, out: String(out), err: String(err) }))
+    const argv = ['python3', '-B', ACCOUNT, ...args]
+    const started = Date.now()
+    const child = execFile(argv[0] ?? '', argv.slice(1), { env: childEnv(), timeout: ACCOUNT_MS },
+      (error, out, err) => {
+        if (error) {
+          logFailed(argv, undefined, started, error, err)
+        }
+        resolve({ ok: !error, out: String(out), err: String(err) })
+      })
     child.stdin?.on('error', () => {})
     child.stdin?.end(stdin ?? '')
   })

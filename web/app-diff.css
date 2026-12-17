@@ -1,0 +1,229 @@
+/* A review's Files Changed tab, linked right after app-detail.css so its rules follow the panel's: the files bar, the
+   file tree, the diffs and Wrap Lines, the diffstat beside the tabs, a review's line comments, and the line
+   comments the diff can't place. */
+
+/* A PR's files: each a box whose heading folds its diff, and the diff as GitHub draws it. */
+/* The files bar pins below the tabs, at the height the panel's scroll handler measures them into --tabs-height, and
+   covers the diffs that scroll under it. Its padding keeps its buttons off the tabs' border once pinned, and its
+   margins leave them where they would sit without it. Its buttons wrap to a second row in a narrow panel. Once the
+   tabs pin, the bar reaches out over the panel's side padding as they do and takes their shadow, which reaches the
+   bar's place a few pixels of scroll before it pins. */
+.files-bar {
+  position: sticky;
+  top: calc(var(--bar-height, 0px) + var(--tabs-height, 0px) - var(--pin-inset));
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: -8px 0 4px;
+  padding: 8px 0;
+  background: var(--bg);
+  --narrow: 0;
+}
+
+.gh-main > .tabnav.pinned:has(~ .files-bar) { box-shadow: none; }
+
+.gh-main > .tabnav.pinned ~ .files-bar {
+  margin-inline: -32px;
+  padding-inline: 32px;
+  box-shadow: 0 1px 0 var(--border), var(--shadow-sticky);
+}
+
+@media (max-width: 900px) {
+  .gh-main > .tabnav.pinned ~ .files-bar { margin-inline: -16px; padding-inline: 16px; }
+}
+
+.files-bar .muted { margin-right: auto; }
+.files-bar .wrap-toggle[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.tree-toggle .when-narrow { display: none; }
+
+/* The file tree left of the diffs: it stays in view below the pinned files bar, which the panel's scroll handler
+   measures into --files-bar-height, while the diffs scroll past, and scrolls on its own when it is taller than the
+   panel. A narrow panel hides it, and its button shows it above the diffs. */
+.files-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.files-body.tree-wide { grid-template-columns: 260px minmax(0, 1fr); }
+.files-diffs { min-width: 0; }
+.file-tree { display: none; font-size: 13px; }
+
+.files-body.tree-wide .file-tree {
+  --tree-top: calc(var(--bar-height, 0px) + var(--tabs-height, 0px) + var(--files-bar-height, 0px)
+    - var(--pin-inset) + 4px);
+  position: sticky;
+  top: var(--tree-top);
+  display: block;
+  align-self: start;
+  max-height: calc(100dvh - 112px - var(--tree-top));
+  overflow-y: auto;
+}
+
+@container (max-width: 760px) {
+  .files-bar { --narrow: 1; }
+  .tree-toggle .when-wide { display: none; }
+  .tree-toggle .when-narrow { display: inline; }
+  .files-body.tree-wide { grid-template-columns: minmax(0, 1fr); }
+  .files-body.tree-wide .file-tree { display: none; }
+  .files-body.tree-narrow .file-tree { position: static; display: block; max-height: 50vh; overflow-y: auto; }
+}
+
+.tree-filter {
+  width: 100%;
+  height: 28px;
+  margin-bottom: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--inset);
+  color: var(--fg);
+  font: 13px/1 var(--sans);
+}
+
+.tree-filter:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
+.tree-rows { margin: 0; padding: 0; list-style: none; }
+
+/* A row's 20px line box holds the name's descenders, which its ellipsis's overflow would clip at the button's
+   line-height of 1. */
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 calc(8px + var(--depth) * 16px);
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: var(--fg);
+  font: 400 13px/20px var(--sans);
+  text-align: left;
+}
+
+.tree-row:hover { background: var(--button-hover); }
+.tree-row.current { background: var(--wash); font-weight: 600; }
+.tree-row .caret { flex: none; width: 16px; color: var(--muted); font-size: 11px; text-align: center; }
+.tree-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-status { flex: none; }
+.file-status.added { color: var(--success); }
+.file-status.deleted { color: var(--error); }
+.file-status.renamed { color: var(--warning); }
+.file-status.modified { color: var(--muted); }
+.tree-empty { margin: 4px 8px; font-size: 12px; }
+.file-head { gap: 10px; font-weight: 400; }
+.file-head .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
+/* A container, so a line's thread can fit the width the diff shows rather than the table's width. */
+.diff-scroll { overflow-x: auto; border-top: 1px solid var(--border); container-type: inline-size; }
+.diff { width: 100%; border-collapse: collapse; font: 12px/20px var(--mono); }
+.diff td { padding: 0 10px; vertical-align: top; }
+
+.diff .ln {
+  width: 1%;
+  min-width: 50px;
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.diff .code { white-space: pre; }
+.diff .sign { display: inline-block; width: 2ch; color: var(--muted); user-select: none; }
+
+/* Wrap Lines: a long line wraps at the diff's width with its spaces kept, breaking inside a word only when the word
+   is wider than the diff. The sign leaves the flow for the cell's left padding, so a wrapped part starts under the
+   line's text. A wrap is soft, so a copy of the lines holds no break where one wrapped. */
+.diff-scroll.wrap .code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-scroll.wrap .code:has(> .sign) { padding-left: calc(10px + 2ch); }
+.diff-scroll.wrap .sign { position: absolute; top: 0; left: 10px; }
+.diff .add { background: color-mix(in srgb, var(--success) 12%, transparent); }
+.diff .add .ln { background: color-mix(in srgb, var(--success) 20%, transparent); }
+.diff .del { background: color-mix(in srgb, var(--error) 12%, transparent); }
+.diff .del .ln { background: color-mix(in srgb, var(--error) 20%, transparent); }
+.diff .hunk { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--muted); }
+
+.tabnav-extra { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 12px; }
+.lines { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.diffstat { display: inline-flex; gap: 1px; }
+.diffstat span { width: 8px; height: 8px; border-radius: 1px; background: var(--wash); }
+.diffstat .added { background: var(--success); }
+.diffstat .removed { background: var(--error); }
+
+/* A review's line comments: the + that opens a line's comment box, and the comments and box under the line. */
+.diff .ln.commentable { cursor: pointer; }
+.diff .ln.commentable:hover { color: var(--accent); }
+.diff .code { position: relative; }
+
+.diff .add-line-comment {
+  position: absolute;
+  top: 1px;
+  left: -9px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--accent);
+  box-shadow: none;
+  color: #ffffff;
+  font: 600 13px/18px var(--sans);
+  opacity: 0;
+}
+
+.diff tr:hover .add-line-comment, .diff .add-line-comment:focus-visible { opacity: 1; }
+.diff .thread-row td { padding: 0; border-block: 1px solid var(--border-muted); }
+
+/*
+ * A line's thread fits the width the diff shows, less its margins, up to 820px, and stays in view while a long line
+ * scrolls the diff sideways.
+ */
+.line-thread {
+  position: sticky;
+  left: 0;
+  display: grid;
+  gap: 8px;
+  max-width: min(820px, 100cqi - 128px);
+  margin: 8px 12px 8px 116px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  font: 14px/1.5 var(--sans);
+  white-space: normal;
+}
+
+.line-thread .reply { justify-self: start; }
+.line-comment { display: flex; gap: 8px; }
+.line-comment + .line-comment { padding-top: 8px; border-top: 1px solid var(--border-muted); }
+.line-comment-main { flex: 1; min-width: 0; }
+.line-comment-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0 4px; margin-bottom: 4px;
+  font-size: 13px; }
+.line-comment-main .reactions { margin-top: 6px; }
+.line-comment-head button.small { margin-left: 4px; }
+/* A line comment's Edit box keeps its buttons beside its note, as the line form does, within a narrow thread. */
+.line-comment .edit-box .comment-foot .muted { flex: 1 1 200px; }
+.badge.unsent { color: var(--warning); }
+.badge.outdated { color: var(--muted); }
+
+.line-form textarea {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--inset);
+  color: var(--fg);
+  font: 14px/1.5 var(--sans);
+  resize: vertical;
+}
+
+.line-form textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--bg); }
+.line-form .comment-foot .muted { flex: 1 1 200px; }
+
+/* Line comments the diff can't place, above it: an outdated one shows the code it was made on. */
+.aside-comments .box-head.static { gap: 8px; cursor: default; }
+.aside-comments .box-head.static:hover { background: var(--panel); }
+.aside-comment { display: grid; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border-muted); }
+.aside-comment .diff-scroll { border: 1px solid var(--border-muted); border-radius: 6px; }
+.aside-comment .diff .commented { background: color-mix(in srgb, var(--warning) 14%, transparent); }
+.aside-where { font-size: 12px; }
+.aside-gone { margin: 0; font-size: 12px; }

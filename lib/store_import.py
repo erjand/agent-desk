@@ -1,13 +1,15 @@
 """
 The store's imports from a host: items, comments, links, runs from the old log, and label colors, with the label
-color writes and the cutover's steps beside them. `Store` in `lib/store.py` inherits `ImportMixin`, whose methods
-use the store's `db`, `write`, `_event`, `_project`, `_labels`, `_settle_order`, `_list_top`, and
+color writes and deletes and the cutover's steps beside them. `Store` in `lib/store.py` inherits `ImportMixin`, whose
+methods use the store's `db`, `write`, `_event`, `_project`, `_labels`, `_settle_order`, `_list_top`, and
 `_settle_list`.
 """
 
 import json
 import re
+import shlex
 
+from store_delete import listed
 from store_schema import IMPORTED_COMMENT, IMPORTED_ITEM, IMPORTED_REVIEW, RUN_RESULT, StoreError, epoch_of, store_time
 
 # How far, in seconds before and after, a run's end in the store may lie from the end an old log line gives for the
@@ -16,7 +18,7 @@ RUN_MATCH_SECONDS = (-60, 120)
 
 
 class ImportMixin:
-    """The methods of `Store` that import from a host, with label colors and cutover steps."""
+    """The methods of `Store` that import from a host, with label colors and deletes and cutover steps."""
 
     # Imports. Each page of records an import reads goes in one transaction without events, and `import_event` writes
     # one event for the whole run, so an import of a thousand items doesn't flood the readers of `events`.
@@ -194,6 +196,25 @@ class ImportMixin:
                             " ON CONFLICT (project, name) DO UPDATE SET color = excluded.color", (project, name, color))
             self._event(project, None, "label-colored", label=name, color=color)
         return True
+
+    def delete_label(self, project, name):
+        """Removes a label from a project's label list. Refuses, changing nothing, while an issue or review in the
+        project carries it, open or closed. The next import brings back a label the host still has."""
+        with self.write():
+            carriers = self.db.execute(
+                "SELECT labels.number, items.kind FROM labels JOIN items ON items.project = labels.project"
+                " AND items.number = labels.number WHERE labels.project = ? AND labels.name = ?"
+                " ORDER BY labels.number", (project, name)).fetchall()
+            if carriers:
+                kinds = {row["kind"] for row in carriers}
+                edits = " or ".join(f"agent-desk {kind} edit <n>" for kind in ("issue", "review") if kind in kinds)
+                numbers = listed([f"#{row['number']}" for row in carriers])
+                them = "" if len(carriers) == 1 else " from them"
+                raise StoreError(f"{name} is still on {numbers}; remove it{them} first with {edits}"
+                                 f" --remove-label {shlex.quote(name)}.")
+            if not self.db.execute("DELETE FROM label_colors WHERE project = ? AND name = ?", (project, name)).rowcount:
+                raise StoreError(f"{project} has no label {name}.")
+            self._event(project, None, "label-deleted", label=name)
 
     def cutover_steps(self, project):
         """

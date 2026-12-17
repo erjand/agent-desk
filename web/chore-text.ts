@@ -18,7 +18,7 @@ const SKILL_NAME = /^(?:[\w.-]+:)?(?!\.+$)[\w.-]+$/
  * `path` where it lives; or `warning` in their place when Claude Code finds no skill by that name. `profile` and
  * `profilePath` hold the checkout's `.agent-skills/<name>/PROFILE.md` when it has one.
  */
-export type ChoreText = { name: string; description: string; html: string; path: string; warning: string | null;
+type ChoreText = { name: string; description: string; html: string; path: string; warning: string | null;
   profile: string | null; profilePath: string | null }
 
 /** A skill file's `description` from its YAML front matter, and the text after the front matter. */

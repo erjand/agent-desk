@@ -16,7 +16,9 @@ function issue(desk: string, number: number, index: number, count: number, kind 
     actions: ['open', 'to-open', ...moves] }
 }
 
-const barn = [issue('barn', 1, 0, 4), issue('barn', 2, 1, 4, 'waiting'), issue('barn', 3, 2, 4), issue('barn', 4, 3, 4)]
+// #4 is an idea whose discussion waits, which holds a place in the start order as a queued issue does.
+const barn = [issue('barn', 1, 0, 4), issue('barn', 2, 1, 4, 'waiting'), issue('barn', 3, 2, 4),
+  issue('barn', 4, 3, 4, 'asked')]
 const rerun: Card = { id: 'barn:7', desk: 'barn', stage: 'queued', key: 'rerun-7', number: 7, actions: ['open'] }
 const fix: Card = { id: 'barn:pr-8', desk: 'barn', stage: 'queued', key: 'rerun-pr-8', number: 8, actions: ['open'] }
 const chore: Card = { id: 'barn:chore-audit', desk: 'barn', stage: 'queued', key: '', actions: [] }
@@ -27,7 +29,8 @@ afterEach(() => {
   ui.toasts = []
 })
 
-test('a queued or waiting issue drags when it shows Move Up or Move Down, and no other Queued card does', () => {
+test('a queued or waiting issue, or one whose request holds a place, drags when it shows Move Up or Move Down, and no '
+  + 'other Queued card does', () => {
   assert.deepEqual(barn.map(canDrag), [true, true, true, true])
   assert.deepEqual([rerun, fix, chore].map(card => [inStartOrder(card), canDrag(card)]),
     [[false, false], [false, false], [false, false]])
@@ -83,6 +86,15 @@ test('an issue in Open, Blocked, Needs Design, Backlog, or Ideas drags when it s
   assert.equal(canDrag(listed('barn', 'idea', 'idea-', 9, 0, 1)), false)
   assert.equal(canDrag(listed('barn', 'open', 'backlog-', 9, 0, 2)), false)
   assert.equal(inListOrder(barn[0] as Card), false)
+})
+
+test('a review in Merging drags, and a drop names the review it lands beside', () => {
+  const [one, two] = [61, 62].map((pr, index) => ({ ...listed('barn', 'merging', 'merging-', pr, index, 2),
+    number: pr - 1, pr })) as [Card, Card]
+  assert.deepEqual([one, two].map(canDrag), [true, true])
+  assert.equal(canDrag({ ...one, key: 'aside-61', actions: ['open'] }), false)
+  assert.deepEqual(dropPost(two, { edge: 'above', number: 61 }),
+    ['/api/list-place', { desk: 'barn', key: 'merging-62', before: 61 }])
 })
 
 test('a drop in a list group lands among its project\'s cards in that group, and none lands on another group or project',

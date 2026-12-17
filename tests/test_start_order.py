@@ -1,5 +1,5 @@
-"""Tests for a project's start order in agent-desk/lib/store.py, which issues join and leave and how `Store.move`
-moves them, and for agent-desk/lib/start_order.py, which sorts it through `Store.sort_order`."""
+"""Tests for a project's start order in agent-desk/lib/store_order.py, which issues join and leave and how
+`Store.move` moves them, and for agent-desk/lib/start_order.py, which sorts it through `Store.sort_order`."""
 
 import json
 import sqlite3
@@ -231,6 +231,80 @@ class StartOrderTest(StoreCase):
         self.assertEqual(self.order(), [4, 1, 3, 2])
         ranks = self.store.db.execute("SELECT number, rank FROM items ORDER BY number")
         self.assertEqual([tuple(row) for row in ranks], [(1, 2), (2, 4), (3, 3), (4, 1), (5, None)])
+
+
+class AskedPlaceTest(StoreCase):
+    """An issue outside queued and waiting holds a place in the start order while its follow-up or discussion waits."""
+
+    def order(self):
+        return [one["number"] for one in self.store.order(REPO)]
+
+    def setUp(self):
+        super().setUp()
+        self.store.create(REPO, "issue", "Queued one", labels=["agent-ready"])
+        self.store.create(REPO, "issue", "Queued two", labels=["agent-ready"])
+        self.store.create(REPO, "issue", "Answered", labels=["needs-design"])
+        self.store.create(REPO, "issue", "Idea", labels=["idea"])
+
+    def follow_up(self, number):
+        return self.store.request_run(REPO, "agent", str(number), env={"EVENT": "issue_comment"})
+
+    def test_a_follow_up_joins_at_the_top_and_leaves_once_it_starts(self):
+        run = self.follow_up(3)
+        self.assertEqual(self.order(), [3, 1, 2])
+        self.assertEqual(self.store.item(REPO, 3)["position"], 1)
+        self.store.run_started(run, "unit.service")
+        self.assertEqual(self.order(), [1, 2])
+        self.assertIsNone(self.store.item(REPO, 3)["position"])
+        self.assertIsNone(self.store.db.execute("SELECT rank FROM items WHERE number = 3").fetchone()[0])
+
+    def test_a_discussion_joins_at_the_end_and_leaves_once_it_is_cancelled(self):
+        run = self.store.request_run(REPO, "agent", "idea-4")
+        self.assertEqual(self.order(), [1, 2, 4])
+        self.store.run_ended(run, "cancelled", waiting=True)
+        self.assertEqual(self.order(), [1, 2])
+        self.assertIsNone(self.store.item(REPO, 4)["position"])
+
+    def test_an_issue_leaves_once_its_run_ends_and_stays_while_another_request_waits(self):
+        first, second = self.store.request_run(REPO, "agent", "idea-4"), self.store.request_run(REPO, "agent", "idea-4")
+        self.store.run_started(first, "unit.service")
+        self.assertEqual(self.order(), [1, 2, 4])
+        self.store.run_ended(second, "ignored")
+        self.store.run_ended(first, "succeeded", 0)
+        self.assertEqual(self.order(), [1, 2])
+
+    def test_a_fresh_start_a_review_follow_up_or_an_in_progress_or_on_hold_issue_gets_no_place(self):
+        self.store.request_run(REPO, "agent", "3", env={"EVENT": "issues"})
+        self.store.request_run(REPO, "agent", "pr-3", env={"EVENT": "issue_comment"})
+        self.store.create(REPO, "issue", "Worked", labels=["in-progress"])
+        self.store.create(REPO, "issue", "Paused", labels=["on-hold"])
+        self.follow_up(5)
+        self.follow_up(6)
+        self.assertEqual(self.order(), [1, 2])
+
+    def test_both_kinds_move_like_queued_issues_and_keep_their_place_through_a_state_change(self):
+        self.follow_up(3)
+        self.store.request_run(REPO, "agent", "idea-4")
+        self.assertEqual(self.order(), [3, 1, 2, 4])
+        self.assertEqual(self.store.move(REPO, 4, "top"), 1)
+        self.assertEqual(self.store.move(REPO, 3, "bottom"), 4)
+        self.assertEqual(self.store.move(REPO, 3, 2), 2)
+        self.assertEqual(self.order(), [4, 3, 1, 2])
+        # Marked designed while its follow-up waits, the issue keeps its place as it becomes queued.
+        self.store.set_state(REPO, 3, "queued")
+        self.assertEqual(self.order(), [4, 3, 1, 2])
+        # Closed, an idea leaves the order though its discussion still waits.
+        self.store.set_state(REPO, 4, "closed", "not planned")
+        self.assertEqual(self.order(), [3, 1, 2])
+
+    def test_a_request_that_waited_without_a_rank_gets_one_when_a_move_settles_the_order(self):
+        self.follow_up(3)
+        self.store.request_run(REPO, "agent", "idea-4")
+        self.store.db.execute("UPDATE items SET rank = NULL WHERE number IN (3, 4)")
+        self.assertEqual(self.order(), [1, 2])
+        self.store.move(REPO, 2, "top")
+        # The follow-up settles at the top and the discussion at the end, and then #2 moves to the top.
+        self.assertEqual(self.order(), [2, 3, 1, 4])
 
 
 if __name__ == "__main__":

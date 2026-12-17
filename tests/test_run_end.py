@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import chore_repeat  # noqa: E402
 import run_end  # noqa: E402
 from test_dispatch import REPO, DispatchCase  # noqa: E402
 
@@ -97,6 +98,26 @@ class StoppedTest(DispatchCase):
         run = self.started("chore", "audit")
         self.stop(run, "success", "killed", "TERM")
         self.assertEqual(self.reported, [])
+
+    def test_a_chore_run_that_does_not_succeed_ends_its_queue(self):
+        for result, code, status in (("timeout", "killed", "TERM"), ("success", "killed", "TERM"),
+                                     ("exit-code", "exited", "1"), ("oom-kill", "killed", "KILL")):
+            with chore_repeat.queues() as data:
+                chore_repeat.set_times(data, REPO, "audit", "forever")
+                chore_repeat.set_times(data, REPO, "refactor", "3")
+            run = self.started("chore", "audit")
+            self.stop(run, result, code, status)
+            with chore_repeat.queues() as data:
+                self.assertEqual(data, {REPO: {"refactor": 2}})
+            self.dispatcher.tick()
+
+    def test_a_chore_run_that_succeeds_leaves_its_queue_to_run_chore(self):
+        with chore_repeat.queues() as data:
+            chore_repeat.set_times(data, REPO, "audit", "forever")
+        run = self.started("chore", "audit")
+        self.assertEqual(self.stop(run, "success", "exited", "0"), ("succeeded", []))
+        with chore_repeat.queues() as data:
+            self.assertEqual(data, {REPO: {"audit": "forever"}})
 
     def test_the_end_is_recorded_when_the_release_fails(self):
         run = self.started("agent", "7")

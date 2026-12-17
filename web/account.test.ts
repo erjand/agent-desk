@@ -76,6 +76,18 @@ test('the key saves through lib/account.py, and no reply or log holds it', async
   assert.doesNotMatch(output, /made-up/)
 })
 
+test('a key the script refuses logs the failed command and the request, and no part of the key', async () => {
+  const output = await logged(async () => {
+    const refused = await postTo('/api/account-key', { key: `${KEY} ${KEY}` })
+    assert.equal(refused.status, 400)
+  })
+  assert.match(output, /agent-desk-web: error: command failed \(exit 1, [\d.]+s\) in .*: python3 -B \S+\/lib\/account\.py key\n {4}The API key has spaces/)
+  assert.match(output, /agent-desk-web: warning: POST \/api\/account-key answered 400: .* \(command: exit 1: The API key has spaces/)
+  for (const part of ['sk-ant', 'made-up', 'WXYZ']) {
+    assert.ok(!output.includes(part), `the log holds ${part}`)
+  }
+})
+
 test('the account switches through lib/account.py, refusing API while no key is set', async () => {
   const refused = await postTo('/api/account', { account: 'api' })
   assert.equal(refused.status, 409)

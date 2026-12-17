@@ -48,7 +48,7 @@ function textOf(desk, name) {
 /** A rendered file in a box, with the line under it that names where it lives. */
 function FileBox({ markup, path }) {
   return html`<div class="comment"><div class="comment-body"><${Markup} markup=${markup}
-    empty="The file holds nothing after its front matter." /></div></div>
+    empty="The file is empty after its front matter." /></div></div>
     <p class="muted chore-path">From <code>${path}</code></p>`
 }
 
@@ -57,7 +57,7 @@ export function ChoreText({ desk, name }) {
   const kept = textOf(desk, name)
   const text = kept.data
   if (!text) {
-    return html`<p class="muted">${kept.status === 'error' ? `Could not read the ${name} skill.` : 'Reading…'}</p>`
+    return html`<p class="muted">${kept.status === 'error' ? `Couldn't read the ${name} skill.` : 'Reading…'}</p>`
   }
   return html`<section class="chore-text">
     ${text.warning ? html`<p class="chore-warning">${text.warning}</p>` : html`

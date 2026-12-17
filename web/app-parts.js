@@ -1,8 +1,6 @@
-// The drawing pieces the list, the Runners sidebar, the card detail, the History column, and the hovercards share:
-// a project's chip and its column's width, the icons, an issue's and PR's numbers, the labels in their GitHub colors,
-// a card's tags, and the label picker, and a body's cleaned HTML beside its writer's initial.
-import { html, useEffect, useRef, useState } from './vendor/preact-htm.js'
-import { clickedItem, deskOf, PROJECT_HUES, ui, visit } from './app-state.js'
+// The list, Runners sidebar, card detail, History column, and hovercards share these display helpers.
+import { html, useEffect, useLayoutEffect, useRef, useState } from './vendor/preact-htm.js'
+import { clickedItem, deskOf, draw, PROJECT_HUES, toggleSide, ui, visit } from './app-state.js'
 
 /**
  * A project's hue, as the index of its --project-<n> color in app.css, by its place on the page: the first six
@@ -13,18 +11,50 @@ export function hueOf(desk) {
   return index < 0 ? -1 : index % PROJECT_HUES
 }
 
+/**
+ * A button waiting for its confirm: `button` stays in its place, pressed, and `children`, the Confirm and Cancel
+ * buttons, open in a popover under it, so the buttons beside it keep their places. The popover lines up with the
+ * button's left edge, or with its right edge when the left would carry it past the card panel's.
+ */
+export function Confirming({ button, children }) {
+  const pop = useRef(null)
+  useLayoutEffect(() => {
+    const box = pop.current
+    const edge = (box.closest('.detail') ?? document.documentElement).getBoundingClientRect().right
+    box.classList.toggle('end', box.getBoundingClientRect().right > edge)
+  }, [])
+  return html`<span class="confirm">${button}<span class="confirm-pop" ref=${pop}>${children}</span></span>`
+}
+
+/** An X that closes the card panel, a view in its place, or a sidebar, with `title` naming the key that does it too. */
+export function CloseButton({ title, onClick }) {
+  return html`<button type="button" class="close-detail" title=${title} aria-label="Close" onClick=${onClick}>
+    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
+      stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button>`
+}
+
+/** The toasts in the page's bottom right corner, each with its tone as a class that colors its left edge. */
+export function Toasts() {
+  return html`<div class="toasts" aria-live="polite">${ui.toasts.map(one => html`<div class="toast ${one.tone}"
+    key=${one.id}>${one.text}</div>`)}</div>`
+}
+
+// The key that shows or hides each sidebar, which app.js handles.
+const SIDE_KEYS = { runners: '\\', history: 'h', chat: '`', github: 'g' }
+
+/** The X at the right end of sidebar `side`'s head, which hides it as its header button and its key do. */
+export function SideClose({ side }) {
+  return html`<${CloseButton} title=${`Close (${SIDE_KEYS[side]})`}
+    onClick=${() => { toggleSide(side); draw() }} />`
+}
+
 export function Chip({ desk }) {
   const hue = hueOf(desk)
   const title = deskOf(desk)?.title ?? desk
   return html`<span class=${hue < 0 ? 'chip' : `chip project-${hue}`}>${title}</span>`
 }
 
-/**
- * A card's numbers in their column: its issue's in gray, then its PR's in green after an arrow when it has both, as
- * `#348 → #349`. A PR without an issue, as a chore's, shows its own number alone. Given the page's link to its item, a
- * number shows the item in the detail view, or with a modifier opens the page at it in a new tab, and pressing the link
- * leaves the press on the row around it alone.
- */
+/** Stop number clicks from reaching the card row, which has its own click handler. */
 export function Numbers({ issue, pr, issueUrl, prUrl }) {
   const follow = event => {
     event.stopPropagation()
@@ -71,7 +101,6 @@ export function Icon({ name, tone }) {
     aria-hidden="true">${ICONS[name]}</svg>`
 }
 
-/** A card's icon and its tone: what kind of work it is, and how it stands. */
 export function iconOf(card) {
   if (card.chore) {
     return ['waiting', 'attention']
@@ -91,7 +120,7 @@ export function iconOf(card) {
     card.stage] ?? ['issue', 'open']
 }
 
-/** A label by name in its project's GitHub color, or GitHub's gray for one the project doesn't list. */
+/** Use GitHub's default label gray for names absent from the project. */
 export function labelOf(desk, name) {
   return { name, color: deskOf(desk)?.labels?.[name] ?? 'ededed' }
 }
@@ -143,30 +172,22 @@ export function Label({ label }) {
 // The labels the New Issue picker never offers: Agent-Ready, which hands the issue to an agent, and in-progress, which
 // a run sets as it claims an issue.
 export const UNOFFERED = new Set(['agent-ready', 'in-progress'])
-// The labels the detail view's picker never offers: UNOFFERED, and the other labels the store keeps as an issue's
-// workflow state in place of a label, so the picker could never show one pressed or take it off. The card's buttons
-// and the agent's runs move those, and item-edit.ts refuses them.
+// The labels the detail view's picker never offers to add: UNOFFERED, and the other labels the store keeps as an
+// issue's workflow state in place of a label. The card's buttons and the agent's runs move those, and item-edit.ts
+// refuses them, except to take needs-design off an issue in that state.
 export const STATE_LABELS = new Set([...UNOFFERED, 'waiting', 'needs-design', 'on-hold'])
 
-/**
- * The project's labels a picker offers, by name, with any label picked or typed, leaving out those in `left`, sorted
- * by name.
- */
 export function offeredLabels(projectLabels, picked, left = UNOFFERED) {
   return [...new Set([...Object.keys(projectLabels ?? {}), ...picked])].filter(name => !left.has(name))
     .sort((a, b) => a.localeCompare(b))
 }
 
-/**
- * A label picker: project `desk`'s labels in their colors, those in `picked` pressed, each pressed to call `onToggle`
- * with its name, and a box holding `typed` that adds a new one through `onAdd`, on Enter or its Add button. `left`
- * names the labels it leaves out, and `onKeyDown` takes the keys pressed anywhere in it.
- */
-export function LabelPicker({ desk, picked, left, typed, disabled, onToggle, onType, onAdd, onKeyDown }) {
+/** `titles` holds what a label's button says on hover, by the label's name. */
+export function LabelPicker({ desk, picked, left, titles, typed, disabled, onToggle, onType, onAdd, onKeyDown }) {
   const names = offeredLabels(deskOf(desk)?.labels, picked, left)
   return html`<div class="label-picker" onKeyDown=${onKeyDown}>
     ${names.length > 0 ? html`<div class="labels">${names.map(name => html`<button type="button" key=${name}
-      class="label-pick" aria-pressed=${String(picked.includes(name))} disabled=${disabled}
+      class="label-pick" aria-pressed=${String(picked.includes(name))} title=${titles?.[name]} disabled=${disabled}
       onClick=${() => onToggle(name)}><${Label} label=${labelOf(desk, name)} /></button>`)}</div>`
       : html`<p class="muted">This project has no labels yet.</p>`}
     <div class="label-new">
@@ -220,8 +241,13 @@ export function viewedPicture(event) {
     return null
   }
   const link = event.target?.closest?.('a.picture-link')
-  const picture = link?.querySelector('img')
-  return picture ? { link, src: picture.getAttribute('src'), alt: picture.getAttribute('alt') ?? '' } : null
+  return link?.querySelector('img') ? pictureOf(link) : null
+}
+
+/** What the viewer shows of the picture `link` wraps, with the link. */
+function pictureOf(link) {
+  const picture = link.querySelector('img')
+  return { link, src: picture.getAttribute('src'), alt: picture.getAttribute('alt') ?? '' }
 }
 
 /** Opens the picture `event` clicked in the viewer through `show`, in place of following its link. */
@@ -234,25 +260,73 @@ export function openPicture(event, show) {
 }
 
 /**
- * A picture over the page at its natural size, shrunk to fit the window. Escape, the close button, or a click outside
- * the picture closes it and returns focus to the link the picture opened from. Keys stay inside it, so the page's own
- * keys, such as Escape closing the issue, wait until it closes.
+ * Every picture the viewer steps through from the one `link` wraps, in page order: those in the item's open tab, across
+ * its description and comments, or in the same body when it shows outside an item's page. A picture the page hides, as
+ * in a closed <details>, isn't one of them.
+ */
+export function picturesAround(link) {
+  const within = link.closest('.gh-main') ?? link.closest('.markdown')
+  return [...within.querySelectorAll('a.picture-link')]
+    .filter(one => one === link || (one.querySelector('img') && one.checkVisibility()))
+    .map(pictureOf)
+}
+
+/** The index `by` pictures after `at` of `count`, going around from the last to the first and back. */
+export function stepped(count, at, by) {
+  return (at + by + count) % count
+}
+
+/**
+ * A key pressed in the viewer. Left and Right go to the previous and next picture through `step`. With a modifier key
+ * they stay the browser's, as Alt+Left goes back. No key reaches the page's own keys.
+ */
+export function onViewerKey(event, step) {
+  event.stopPropagation()
+  const by = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
+  if (by !== 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault()
+    step(by)
+  }
+}
+
+/** The viewer's buttons to the previous and next of `count` pictures, which go there through `step`; none for one. */
+export function PictureArrows({ count, step }) {
+  if (count < 2) {
+    return null
+  }
+  return [['previous', -1, 'Previous picture (←)', 'M10 3l-5 5 5 5'], ['next', 1, 'Next picture (→)', 'M6 3l5 5-5 5']]
+    .map(([side, by, title, path]) => html`<button type="button" key=${side} class=${`picture-arrow ${side}`}
+      title=${title} aria-label=${title} onClick=${() => step(by)}>
+      <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
+        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d=${path} /></svg></button>`)
+}
+
+/**
+ * A picture over the page at its natural size, shrunk to fit the window. Left, Right, and the arrow buttons step
+ * through the pictures around it. Escape, the close button, or a click outside the picture closes it and focuses the
+ * link of the picture last shown, which scrolls the page there. Keys stay inside it, so the page's own keys, such as
+ * Escape closing the issue, wait until it closes.
  */
 function PictureViewer({ picture, onClose }) {
   const dialog = useRef(null)
+  const [pictures] = useState(() => picturesAround(picture.link))
+  const [at, setAt] = useState(() => pictures.findIndex(one => one.link === picture.link))
   useEffect(() => dialog.current.showModal(), [])
+  const step = by => setAt(now => stepped(pictures.length, now, by))
+  const shown = pictures[at]
   const closed = () => {
     onClose()
-    picture.link.focus()
+    shown.link.focus()
   }
-  return html`<dialog ref=${dialog} class="picture-viewer" aria-label=${picture.alt || 'Picture'} onClose=${closed}
-    onKeyDown=${event => event.stopPropagation()}
+  return html`<dialog ref=${dialog} class="picture-viewer" aria-label=${shown.alt || 'Picture'} onClose=${closed}
+    onKeyDown=${event => onViewerKey(event, step)}
     onClick=${event => event.target === dialog.current && dialog.current.close()}>
-    <img src=${picture.src} alt=${picture.alt} />
+    <img src=${shown.src} alt=${shown.alt} />
     <button type="button" class="picture-close" title="Close (Esc)" aria-label="Close"
       onClick=${() => dialog.current.close()}>
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"
         stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg></button>
+    <${PictureArrows} count=${pictures.length} step=${step} />
   </dialog>`
 }
 
@@ -335,10 +409,23 @@ export function PostingFooter({ person }) {
   </div>` : null
 }
 
+/** The name the person at the page gave, for their own posts as `you`, or null for anyone else or no name. */
+export function givenName(person) {
+  return person.login === 'you' ? person.name ?? ui.server?.me?.name ?? null : null
+}
+
 const PROVIDER_MARKS = { anthropic: '/anthropic.svg', openai: '/openai.svg' }
 
-/** A provider mark or an author's initial, hidden from screen readers since their name follows it. */
+/**
+ * A provider mark, agent-desk's own icon for what the desk posts, or an author's initial, hidden from screen readers
+ * since their name follows it.
+ */
 export function Avatar({ person, size = 40 }) {
+  if (person.login === 'desk') {
+    return html`<span class="avatar avatar-desk" aria-hidden="true" style=${{ width: size, height: size }}>
+      <img src="/favicon.svg" alt="" />
+    </span>`
+  }
   const provider = person.posting?.provider
   if (Object.hasOwn(PROVIDER_MARKS, provider)) {
     return html`<span class=${`avatar avatar-provider avatar-${provider}`} aria-hidden="true"
@@ -346,7 +433,26 @@ export function Avatar({ person, size = 40 }) {
       <img src=${PROVIDER_MARKS[provider]} alt="" />
     </span>`
   }
-  const { initial, hue } = avatarOf(authorName(person))
+  // The person at the page keeps their own color when they give a name, and shows its first letter.
+  const { hue } = avatarOf(authorName(person))
+  const { initial } = avatarOf(givenName(person) ?? authorName(person))
   const style = { width: `${size}px`, height: `${size}px`, fontSize: `${Math.round(size * 0.45)}px` }
   return html`<span class=${`avatar avatar-${hue}`} aria-hidden="true" style=${style}>${initial}</span>`
+}
+
+/**
+ * How long a review's runs worked, as its sidebar's Time Worked shows it, such as `1h 12m over 3 runs`, or the
+ * duration alone for one run; null without runs. Each run counts from its start to its end, and one still working to
+ * `now`. A duration reads `<1m` under a minute, minutes under an hour, and hours and minutes from there.
+ */
+export function timeWorked(runs, now = Date.now()) {
+  if (!runs?.length) {
+    return null
+  }
+  const ms = runs.reduce((sum, run) => sum
+    + Math.max(0, (run.endedAt ? Date.parse(run.endedAt) : now) - Date.parse(run.startedAt)), 0)
+  const minutes = Math.floor(ms / 60_000)
+  const duration = minutes < 1 ? '<1m' : minutes < 60 ? `${minutes}m`
+    : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  return runs.length === 1 ? duration : `${duration} over ${runs.length} runs`
 }

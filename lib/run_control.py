@@ -15,23 +15,28 @@ from run_units import systemd
 
 def stop_runs(desk, project, kind, target, dry=False, run=systemd):
     """
-    Ends the runs on a target: stops the unit of each one working, whose exit handler records it as cancelled, and
-    drops each request still waiting. An issue that waited for its dropped request goes back as unpark says, so the
-    dispatcher's wake never asks for it again. Returns the units it stopped, or
-    with `dry` the units it would stop.
+    Ends the runs on a target: in one write it drops each request still waiting, and then stops the unit of each run
+    working, whose exit handler records it as cancelled. The dispatcher waits for the write, so it can't start a
+    request between the read and the drop. An issue that waited for its dropped request goes back as unpark says, so
+    the dispatcher's wake never asks for it again. Returns the units it stopped, or with `dry` the units it would stop,
+    reading the store without writing it.
     """
-    units, dropped = [], False
-    for row in desk.runs(("requested", "running")):
-        if (row["project"], row["kind"], row["target"]) != (project, kind, target):
-            continue
-        if row["status"] == "running" and row["unit"]:
-            units.append(row["unit"])
-            if not dry:
-                run(["systemctl", "--user", "stop", "--no-block", row["unit"]])
-        elif not dry:
-            dropped |= desk.run_ended(row["id"], "cancelled")
-    if dropped:
-        unpark(desk, project, kind, target)
+    def mine():
+        return [row for row in desk.runs(("requested", "running"))
+                if (row["project"], row["kind"], row["target"]) == (project, kind, target)]
+
+    if dry:
+        return [row["unit"] for row in mine() if row["status"] == "running" and row["unit"]]
+    with desk.write():
+        rows, dropped = mine(), False
+        for row in rows:
+            if row["status"] == "requested":
+                dropped |= desk.run_ended(row["id"], "cancelled", waiting=True)
+        if dropped:
+            unpark(desk, project, kind, target)
+    units = [row["unit"] for row in rows if row["status"] == "running" and row["unit"]]
+    for unit in units:
+        run(["systemctl", "--user", "stop", "--no-block", unit])
     return units
 
 

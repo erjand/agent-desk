@@ -6,11 +6,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
+import type { Desk, Loop } from './state.ts'
+
 // state.ts places hold.json under XDG_STATE_HOME when it loads, so the folder is set before hold.ts is imported.
 const home = mkdtempSync(join(tmpdir(), 'agent-desk-hold-'))
 process.env.XDG_STATE_HOME = home
-const { agentSlotsOf, configAgentSlots, configGpuSlots, DEFAULT_AGENT_SLOTS, gpuSlotsOf, readHold, readUsage } =
-  await import('./hold.ts')
+const { agentSlotsOf, changeHold, changeSlots, configAgentSlots, configGpuSlots, configWorktreeMode, DEFAULT_AGENT_SLOTS,
+  gpuSlotsOf, readHold, readUsage, worktreeModeOf } = await import('./hold.ts')
+const { TAG, tracking } = await import('./log.ts')
+const { desks } = await import('./state.ts')
 const folder = join(home, 'agent-desk')
 const file = join(folder, 'hold.json')
 
@@ -21,7 +25,7 @@ function hold(data: unknown): void {
   writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data))
 }
 
-const auto = { state: 'running', since: null, before: 'running', projects: {} }
+const auto = { state: 'running', since: null, before: 'running', projects: {}, beforeProjects: {} }
 
 test('without a hold file, or with one that isn\'t JSON, every new run starts', () => {
   rmSync(file, { force: true })
@@ -39,6 +43,47 @@ test('Resume goes back to Auto from any mode but Manual', () => {
   hold({ state: 'held', before: 'held' })
   assert.equal(readHold().before, 'running')
 })
+
+test('Hold on All keeps the modes projects had of their own, which Resume gives back', () => {
+  hold({ state: 'held', before: 'running', before_projects: { 'org/game': 'manual', 'org/old': 'sleep' } })
+  assert.deepEqual(readHold().beforeProjects, { 'org/game': 'manual' })
+  hold({ state: 'manual', before_projects: { 'org/game': 'manual' } })
+  assert.deepEqual(readHold().beforeProjects, {})
+})
+
+/** The toasts changeHold sends for Resume with `projects` on the desk, from hold.json's `data`. */
+async function resumed(data: unknown, projects: string[]): Promise<[string, string | undefined][]> {
+  hold(data)
+  desks.clear()
+  for (const repo of projects) {
+    desks.set(repo, { id: repo, repo, title: repo } as Desk)
+  }
+  const toasts: [string, string | undefined][] = []
+  const loop = { publish: () => {}, refreshAll: async () => {}, toast: (text: string, tone?: string) => {
+    toasts.push([text, tone])
+  } } as unknown as Loop
+  try {
+    await changeHold(loop, 'resume')
+  } finally {
+    desks.clear()
+  }
+  return toasts
+}
+
+test('Resume names the mode the projects come back in when they share one, and no single mode when they differ',
+  async () => {
+    const mixed = { state: 'held', before: 'running', before_projects: { 'org/game': 'manual' } }
+    assert.deepEqual(await resumed(mixed, ['org/game', 'org/site']),
+      [['Back to the modes before Hold.', 'success']])
+    assert.deepEqual(readHold().projects, { 'org/game': 'manual' })
+    // A project set to a mode on Hold comes back in that mode, which here every project shares.
+    const set = { state: 'held', before: 'running', before_projects: { 'org/game': 'manual' },
+      projects: { 'org/game': 'running' } }
+    assert.deepEqual(await resumed(set, ['org/game', 'org/site']), [['Auto mode is on.', 'success']])
+    assert.deepEqual(await resumed({ state: 'held', before: 'manual' }, ['org/game', 'org/site']),
+      [['Manual: runs start when you press Start.', 'success']])
+    assert.deepEqual(await resumed({ state: 'held', before: 'running' }, []), [['Auto mode is on.', 'success']])
+  })
 
 test('a state the desk doesn\'t know, such as the sleep it no longer has, reads as Auto', () => {
   hold({ state: 'sleep', since: '2026-11-11T07:00:00-0600', before: 'manual', requeue: [{ run: 1 }] })
@@ -86,6 +131,20 @@ test('a project\'s gpu slots stay unset until its config or an override sets the
   hold({ state: 'running', slots: { 'org/game': { agent: 2, gpu: 0 } } })
   assert.deepEqual(gpuSlotsOf('org/game', null), { count: 0, config: null, override: true })
   assert.deepEqual(gpuSlotsOf('org/site', 2), { count: 2, config: 2, override: false })
+})
+
+test('a project\'s worktree mode follows its config, or Worktrees, until an override sets it', () => {
+  assert.equal(configWorktreeMode({ worktree: { mode: 'branch' } }), 'branch')
+  for (const odd of [{}, { worktree: null }, { worktree: { mode: 'one' } }, { worktree: { seeds: [] } }]) {
+    assert.equal(configWorktreeMode(odd), 'worktrees', JSON.stringify(odd))
+  }
+  rmSync(file, { force: true })
+  assert.deepEqual(worktreeModeOf('org/game', 'worktrees'), { count: 'worktrees', config: 'worktrees', override: false })
+  hold({ state: 'running', slots: { 'org/game': { agent: 1, worktree: 'branch' }, 'org/site': { worktree: 'odd' } } })
+  assert.deepEqual(worktreeModeOf('org/game', 'worktrees'), { count: 'branch', config: 'worktrees', override: true })
+  assert.deepEqual(worktreeModeOf('org/site', 'branch'), { count: 'branch', config: 'branch', override: false })
+  // The mode isn't a slot count, so the agent stepper reads past it.
+  assert.deepEqual(agentSlotsOf('org/game', 3), { count: 1, config: 3, override: true })
 })
 
 const usageFile = join(folder, 'usage.json')
@@ -151,4 +210,29 @@ test('Claude quota windows expire at their own reset and retain their own readin
   usage({ ...weekly, five_hour: { ...short, read_at: now - 3600 } })
   assert.equal(readUsage(now).problem, null)
   assert.equal(readUsage(now).fiveHour, null)
+})
+
+test('a change lib/hold.py refuses logs the failed command, and notes its error for the request under way', async () => {
+  const entries: string[] = []
+  const real = console.error
+  console.error = (...args: unknown[]) => { entries.push(args.map(String).join(' ')) }
+  let published = 0
+  const loop = { publish: () => { published += 1 } } as unknown as Loop
+  let noted: readonly string[] = []
+  try {
+    assert.equal(await tracking(async failed => {
+      noted = failed
+      return await changeSlots(loop, { repo: 'org/game' } as Desk, 'agent', -1)
+    }), false)
+  } finally {
+    console.error = real
+  }
+  assert.equal(published, 1)
+  assert.equal(entries.length, 1)
+  const [head = '', ...tail] = (entries[0] ?? '').split('\n')
+  assert.match(head, new RegExp(`^${TAG} error: command failed \\(exit 2, \\d+\\.\\ds\\) in .*: python3 -B \\S+/lib/hold\\.py `
+    + 'slots org/game agent=-1$'))
+  assert.match(tail.join('\n'), /^ {4}agent-desk slots: agent=-1: name a kind of agent/)
+  assert.deepEqual(noted.length, 1)
+  assert.match(noted[0] ?? '', /^exit 2: agent-desk slots: agent=-1: name a kind/)
 })

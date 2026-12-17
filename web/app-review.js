@@ -4,7 +4,7 @@
 // when given a change.
 import { html } from './vendor/preact-htm.js'
 import { commentEdit, EditedMark } from './app-edit.js'
-import { authorName, Avatar, clean, Markup, PostingFooter, Reaction } from './app-parts.js'
+import { authorName, Avatar, clean, Confirming, Markup, PostingFooter, Reaction } from './app-parts.js'
 import { age, draw, post, remember, toast, ui } from './app-state.js'
 
 // What each of a review's buttons reads, and reads while its request runs.
@@ -99,7 +99,7 @@ export async function reviewAct(desk, pr, action, reload, text = '', draft = `${
       ui.drafts.delete(draft)
       ui.previewing.delete(draft)
     }
-    toast(sent.said ?? 'Done.')
+    toast(sent.said ?? 'Done.', 'success')
     reload()
   }
   draw()
@@ -125,7 +125,7 @@ export function pressReview(desk, pr, action, reload, text = '') {
 }
 
 /**
- * One of a review's buttons; Close asks to confirm first, and each is disabled while its request runs. Given `hotkey`,
+ * One of a review's buttons; Close asks to confirm first, in a popover under it, and each is disabled while its request runs. Given `hotkey`,
  * it shows the key that presses it, as the header's buttons do.
  */
 export function ReviewButton({ desk, pr, action, reload, text, small, hotkey }) {
@@ -135,13 +135,16 @@ export function ReviewButton({ desk, pr, action, reload, text, small, hotkey }) 
   const cls = [kind, small ? 'small' : undefined].filter(Boolean).join(' ') || undefined
   const hint = name => (hotkey ? html` <kbd>${name}</kbd>` : null)
   if (ui.reviewConfirm === key) {
-    return html`<span class="confirm">
+    const cancel = () => {
+      ui.reviewConfirm = null
+      draw()
+    }
+    return html`<${Confirming} button=${html`<button type="button" class=${cls} aria-pressed="true" onClick=${cancel}>
+      ${REVIEW_LABELS[action]}${hint(hotkey)}</button>`}>
       <button type="button" class=${cls} onClick=${() => void reviewAct(desk, pr, action, reload, text?.() ?? '')}>
         Confirm ${REVIEW_LABELS[action]}${hint(hotkey)}</button>
-      <button type="button" class=${small ? 'small' : undefined} onClick=${() => {
-        ui.reviewConfirm = null
-        draw()
-      }}>Cancel${hint('Esc')}</button></span>`
+      <button type="button" class=${small ? 'small' : undefined} onClick=${cancel}>Cancel${hint('Esc')}</button>
+    <//>`
   }
   return html`<button type="button" class=${cls} disabled=${busy}
     onClick=${() => pressReview(desk, pr, action, reload, text?.() ?? '')}>
@@ -366,6 +369,25 @@ function toggleTree(event) {
   draw()
 }
 
+/** Switches Wrap Lines on the diffs, and remembers the choice in this browser. */
+export function toggleWrap() {
+  ui.diffWrap = !ui.diffWrap
+  remember('diff-wrap', ui.diffWrap)
+  draw()
+}
+
+/** The files bar's button that wraps the diffs' long lines at the panel's width, or lets them run on and scroll. */
+export function WrapToggle() {
+  return html`<button type="button" class="small wrap-toggle" aria-pressed=${String(ui.diffWrap)}
+    title="Wrap long lines at the panel's width, or keep each on one row and scroll sideways"
+    onClick=${toggleWrap}>Wrap Lines</button>`
+}
+
+/** The class of a box that holds a diff, which wraps its lines while Wrap Lines is on. */
+export function diffScrollClass() {
+  return ui.diffWrap ? 'diff-scroll wrap' : 'diff-scroll'
+}
+
 /** The mark of a file's status in the tree. */
 function StatusMark({ status }) {
   return html`<svg class=${`file-status ${status}`} viewBox="0 0 16 16" width="16" height="16" fill="none"
@@ -528,7 +550,7 @@ function LineThread({ desk, pr, path, line, comments, reload }) {
  * show too.
  */
 function Diff({ desk, pr, file, onLines, reload, commentable }) {
-  return html`<div class="diff-scroll"><table class="diff"><tbody>${file.lines.flatMap((line, index) => {
+  return html`<div class=${diffScrollClass()}><table class="diff"><tbody>${file.lines.flatMap((line, index) => {
     if (line.kind === 'hunk' || line.kind === 'note') {
       return [html`<tr class=${line.kind === 'hunk' ? 'hunk' : 'note-row'} key=${index}><td class="ln" colspan="2"></td>
         <td class=${line.kind === 'hunk' ? 'code' : 'code muted'}>${line.text}</td></tr>`]
@@ -562,22 +584,22 @@ function AsideComments({ desk, pr, comments, reload }) {
     ${list.map(comment => html`<div class="aside-comment" key=${comment.id}>
       <div class="aside-where"><code>${comment.path}</code> <span class="muted">line ${comment.line}</span>
         ${comment.outdated ? html` <span class="badge outdated">Outdated</span>` : null}</div>
-      ${comment.code?.length ? html`<div class="diff-scroll"><table class="diff"><tbody>${comment.code.map(row =>
+      ${comment.code?.length ? html`<div class=${diffScrollClass()}><table class="diff"><tbody>${comment.code.map(row =>
         html`<tr key=${row.line} class=${row.line === comment.line ? 'same commented' : 'same'}>
           <td class="ln">${row.line}</td><td class="code">${row.text}</td></tr>`)}</tbody></table></div>`
         : comment.outdated ? html`<p class="muted aside-gone">The code it was made on is no longer in git.</p>` : null}
       <${LineComment} desk=${desk} pr=${pr} comment=${comment} reload=${reload} />
     </div>`)}
   </div>`)
-  return html`${section('Outdated', outdated, 'A commit since changed the line each was made on.')}
-    ${section('Outside the diff', hidden, 'Each is on a line the diff leaves out.')}`
+  return html`${section('Outdated', outdated, 'A later commit changed their lines.')}
+    ${section('Outside the diff', hidden, 'They sit on lines the diff leaves out.')}`
 }
 
 /**
  * A review's files, each in a box whose heading folds its diff away, with buttons that fold or open them all, and its
  * line comments under their lines; or why it has no diff to show. A folder tree of the files sits left of the diffs,
- * or above them in a narrow panel, and a button in the files bar shows or hides it. While the review is open, a bar
- * sends the line comments that wait to the agent.
+ * or above them in a narrow panel, and a button in the files bar shows or hides it. Another wraps the diffs' long
+ * lines. While the review is open, a bar sends the line comments that wait to the agent.
  */
 export function Files({ pr, desk, reload }) {
   const { onLines, above } = placeComments(pr.files, pr.lineComments ?? [])
@@ -595,6 +617,7 @@ export function Files({ pr, desk, reload }) {
       <button type="button" class="small tree-toggle" onClick=${toggleTree}>
         <span class="when-wide">${ui.fileTree ? 'Hide' : 'Show'} File Tree</span>
         <span class="when-narrow">${ui.fileTreeNarrow ? 'Hide' : 'Show'} File Tree</span></button>
+      <${WrapToggle} />
       <span class="muted">${counted(pr.files.length, 'file')}</span>
       ${sendable && waiting > 0 ? html`<span class="attention-text">${counted(waiting, 'line comment')} not sent</span>
         <${ReviewButton} desk=${desk} pr=${pr} action="send" reload=${reload} small=${true} />` : null}

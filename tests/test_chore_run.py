@@ -6,12 +6,13 @@ each chore's runs from the same store, with gh serving only its runner and open-
 import json
 import sqlite3
 import sys
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from test_work_scripts import PUSH, REPO, SIGNED, UNIT, Desk, git  # noqa: E402
+from test_work_scripts import PUSH, REPO, ROOT, SIGNED, UNIT, Desk, fail_store_read, git  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
@@ -50,7 +51,9 @@ class RunChoreTest(ChoreDesk):
         env = self.codex_fake()
         result = self.run_lib("run-chore.sh", SKILL, FAKE_AGENT=OPEN_REVIEW, AGENT_DESK_ISSUE_RUNNER="codex", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"Read and follow the {SKILL} skill in {skill}.", self.codex_log.read_text())
+        prompt = self.codex_prompt(self.codex_log.read_text().splitlines())
+        opener = self.unattended()
+        self.assertTrue(prompt.startswith(f"{opener}\n\nRead and follow the {SKILL} skill in {skill}."), prompt)
         self.assertEqual(len(self.store.items(REPO, "review")), 1)
         self.assertEqual(self.claude_args(), [])
 
@@ -63,7 +66,8 @@ class RunChoreTest(ChoreDesk):
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.claude_args()
         prompt = "\n".join(args[2:args.index("--permission-mode")])
-        self.assertTrue(prompt.startswith(f"/{SKILL}\n"))
+        # Claude Code expands the slash command only at the start of the prompt, so the opener follows it.
+        self.assertTrue(prompt.startswith(f"/{SKILL}\n\n{self.unattended()}\nWork in this directory, "), prompt)
         branch = "agent/" + Path(args[0]).name.removeprefix("desk-")
         self.assertIn(f"`agent-desk review create --branch {branch} --title <title> --body-file <file>`", prompt)
         self.assertNotIn("workflow", prompt)
@@ -77,6 +81,16 @@ class RunChoreTest(ChoreDesk):
         self.assertEqual(json.loads(entry)["pr"], review["number"])
         self.assertEqual(self.requests(), [])
 
+    def test_the_prompt_points_at_the_work_issue_skills_description_layout(self):
+        result = self.run_lib("run-chore.sh", SKILL, FAKE_AGENT=OPEN_REVIEW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.claude_args()
+        prompt = " ".join(args[2:args.index("--permission-mode")]).replace("\n", " ")
+        skill = ROOT / "inbox" / "skills" / "work-issue" / "SKILL.md"
+        self.assertIn(f"Step 6 of the work-issue skill in {skill} describes", prompt)
+        self.assertIn("a `## Changes` table with the columns File(s), Description, and Why", prompt)
+        self.assertIn("| File(s) | Description | Why |", skill.read_text())
+
     def test_a_run_without_a_review_removes_its_worktree_and_its_branch_on_origin_when_origins_main_holds_it(self):
         # An earlier push queue sent the branch before the agent committed anything.
         result = self.run_lib("run-chore.sh", SKILL, FAKE_AGENT=PUSH)
@@ -85,6 +99,22 @@ class RunChoreTest(ChoreDesk):
         self.assertEqual(self.chore_worktrees(), [])
         self.assertRegex(result.stdout, r"Deleted agent/chore-tidy-\d{8}-\d{4} on origin\.")
         self.assertEqual(self.origin_branches(), "")
+
+    def test_a_run_whose_review_cant_be_read_keeps_its_worktree_and_branch(self):
+        # Only the first read of the branch's reviews fails, so nothing but the run's own check keeps the worktree.
+        fail_store_read(self.root / "fakes", "review list")
+        fake = self.root / "fakes" / "python3"
+        fake.write_text(fake.read_text().replace("    exit 1\n", f'    rm "{fake}"\n    exit 1\n'))
+        result = self.run_lib("run-chore.sh", SKILL, FAKE_AGENT=f"{PUSH} && {OPEN_REVIEW}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(fake.exists())
+        [worktree] = self.chore_worktrees()
+        branch = worktree.replace("desk-", "agent/")
+        self.assertIn(f"agent-desk couldn't read the reviews of {branch}, so the run keeps the branch and ",
+                      result.stdout)
+        self.assertNotIn("The chore opened no review.", result.stdout)
+        self.assertEqual(git("branch", "--show-current", cwd=self.root / worktree), branch)
+        self.assertEqual(self.origin_branches(), branch)
 
     def test_a_run_without_a_review_keeps_its_branch_on_origin_out_of_reach(self):
         result = self.run_lib("run-chore.sh", SKILL,
@@ -201,7 +231,7 @@ class ScheduleTest(ChoreDesk):
     def test_a_chore_that_files_issues_waits_on_their_count_and_one_that_opens_reviews_on_its_review(self):
         (self.main / ".agent-desk.json").write_text(json.dumps({
             "presence": "always", "resources": {"needGB": {"chore": 0}, "reserveGB": 0, "maxMemoryPressure": 100},
-            "chores": {"every": {"audit": 3, "security-audit": 3, SKILL: 3}, "gapHours": 1, "minFreeGB": 0,
+            "chores": {"every": {"audit": 3, "audit-security": 3, SKILL: 3}, "gapHours": 1, "minFreeGB": 0,
                        "maxAuditIssues": 2}}))
 
         def nexts():
@@ -214,10 +244,49 @@ class ScheduleTest(ChoreDesk):
         for title in ("Open hole", "Another hole"):
             self.store.create(REPO, "issue", title, labels=("security",))
         self.store.create(REPO, "review", "Tidy", branch=f"agent/chore-{SKILL}-20261113-1200")
-        self.assertEqual(nexts(), {"audit": "now", "security-audit": "waiting on 2 open security issues",
+        self.assertEqual(nexts(), {"audit": "now", "audit-security": "waiting on 2 open security issues",
                                    SKILL: "waiting on PR #5"})
         self.assertIn("Asked for a run of audit.", self.chores("tick"))
         self.assertEqual(self.requests(), [("audit", "requested", "desk")])
+
+    def test_a_tick_that_cannot_read_what_holds_a_chore_back_fails_and_asks_for_no_run(self):
+        for skill, read in (("audit", "issue list --label audit"), (SKILL, "review list --state open")):
+            with self.subTest(read=read):
+                (self.main / ".agent-desk.json").write_text(json.dumps({
+                    "presence": "always", "chores": {"every": {skill: 3}, "gapHours": 1, "minFreeGB": 0}}))
+                fail_store_read(self.root / "fakes", read)
+                result = self.run_lib("chores.sh", "tick", AGENT_DESK_RUN="", AGENT_DESK_UNIT="")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("database is locked", result.stderr)
+                self.assertEqual(self.requests(), [])
+
+    def test_fractions_of_days_hours_and_gb_schedule_a_chore_that_has_run(self):
+        (self.main / ".agent-desk.json").write_text(json.dumps({
+            "presence": "always", "chores": {"every": {SKILL: 0.5, "lint": 2.0}, "gapHours": 0.25,
+                                             "minFreeGB": 0.5}}))
+        started = time.time()
+        self.store.run_ended(self.store.request_run(REPO, "chore", SKILL), "succeeded", 0)
+        ended = time.time()
+
+        def at(seconds):
+            return {time.strftime("%a %b %-d %H:%M", time.localtime(moment + seconds)) for moment in (started, ended)}
+
+        status = self.chores("status")
+        self.assertEqual([row.split()[:2] for row in status.splitlines()[1:]], [["lint", "2d"], [SKILL, "0.5d"]])
+        # The chore that ran comes back after half a day, and the one that never ran waits out the quarter-hour gap.
+        last, upcoming = self.row(SKILL, status)
+        self.assertRegex(last, r"^done \w{3} ")
+        self.assertIn(upcoming, at(12 * 3600))
+        self.assertIn(self.row("lint", status)[1], at(15 * 60))
+        self.assertRegex(self.chores("tick"), r"^lint starts no earlier than ")
+
+    def test_a_fraction_of_a_gb_sets_the_memory_a_due_chore_needs(self):
+        for free in (0.5, 99999.5):
+            (self.main / ".agent-desk.json").write_text(json.dumps({
+                "presence": "always", "chores": {"every": {SKILL: 1}, "gapHours": 1, "minFreeGB": free}}))
+            if free < 1:
+                self.assertEqual(self.row()[1], "now")
+        self.assertRegex(self.row()[1], r"^now, but only \d+ GB of memory is free, under the 99999.5 GB a chore needs$")
 
     def test_a_long_chore_name_widens_its_column_and_keeps_its_prefix(self):
         long = "singleshot-untested-one"
@@ -225,7 +294,7 @@ class ScheduleTest(ChoreDesk):
             "presence": "always", "chores": {"every": {SKILL: 3, long: 7}, "gapHours": 1, "minFreeGB": 0}}))
         header, *rows = self.chores("status").splitlines()
         self.assertEqual(header.index(" Every") + 1, len(long) + 1)
-        self.assertEqual([row.split()[:2] for row in rows], [[SKILL, "3d"], [long, "7d"]])
+        self.assertEqual([row.split()[:2] for row in rows], [[long, "7d"], [SKILL, "3d"]])
         self.assertEqual({row.index(" 3d" if row.startswith(SKILL) else " 7d") + 1 for row in rows}, {len(long) + 1})
 
     def test_a_chore_renamed_while_its_review_waits_counts_from_its_runs_under_the_new_name(self):

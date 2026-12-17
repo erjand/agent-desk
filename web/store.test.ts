@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import { storeFixture } from './store-fixture.ts'
-import { choreReviews, hashedColor, labelColors, lastEvent, reviewCosts, storedAnswers, storedComments,
+import { choreReviews, hashedColor, labelColors, lastEvent, reviewCosts, reviewRuns, storedAnswers, storedComments,
   storedLineComments, storeOpens, storeProblem, useStore } from './store.ts'
 
 test('a store that can\'t be read logs the first error of a streak, names it until it reads, and reopens when replaced',
@@ -130,4 +130,52 @@ test('a comment sent to the agent waits for its answer only once the dispatcher 
     'answer(1, db.execute("SELECT MAX(id) FROM comments").fetchone()[0], "run", 160)'].join('\n'), path)
   assert.equal(storedAnswers('me/app', 1).waiting, false)
   assert.deepEqual([...storedAnswers('me/app', 1).runs.values()], [160])
+})
+
+test('a review\'s runs are the agent runs on its issue and itself, its fix runs, and the runs that reported it', () => {
+  useStore(storeFixture(`
+p = "me/app"
+store.create(p, "issue", "Paint the fence")
+store.create(p, "review", "Paint the fence", branch="agent/issue-1", fixes=[1])
+store.create(p, "issue", "Mend the gate")
+store.create(p, "review", "Trim the comments", branch="agent/trim-comments")
+store.create(p, "review", "By hand", branch="mine")
+
+def ran(project, kind, target, start, end=None, review=None):
+    run = store.request_run(project, kind, target)
+    store.run_started(run, "unit")
+    if end:
+        store.run_ended(run, "succeeded", 0)
+    if review:
+        store.run_result(run, review=review)
+    db.execute("UPDATE runs SET started_at = ?, ended_at = ? WHERE id = ?",
+               (f"2026-12-01T{start}Z", f"2026-12-01T{end}Z" if end else None, run))
+    db.commit()
+
+ran(p, "agent", "1", "09:00:00", "09:40:00", review=2)
+ran(p, "fix", "2", "11:00:00", "11:12:00")
+ran(p, "agent", "1", "12:00:00", "12:20:00")
+ran(p, "agent", "pr-2", "13:00:00", "13:05:00")
+ran(p, "agent", "1", "14:00:00")
+# Runs that never started, runs on other work, and another project's run on its own #1.
+store.request_run(p, "agent", "1")
+store.run_waits(store.request_run(p, "fix", "2"), "serial", "the serial slot")
+ran(p, "agent", "3", "09:00:00", "10:00:00")
+ran(p, "fix", "4", "09:00:00", "09:30:00")
+ran("me/other", "agent", "1", "09:00:00", "10:00:00")
+# A chore's review counts the chore run that opened it and its fix run.
+ran(p, "chore", "trim-comments", "08:00:00", "08:15:00", review=4)
+ran(p, "fix", "4", "10:00:00", "10:30:00")
+`))
+  assert.deepEqual(reviewRuns('me/app', 2, [1]).map(run => [run.startedAt, run.endedAt]), [
+    ['2026-12-01T09:00:00Z', '2026-12-01T09:40:00Z'],
+    ['2026-12-01T11:00:00Z', '2026-12-01T11:12:00Z'],
+    ['2026-12-01T12:00:00Z', '2026-12-01T12:20:00Z'],
+    ['2026-12-01T13:00:00Z', '2026-12-01T13:05:00Z'],
+    ['2026-12-01T14:00:00Z', null],
+  ])
+  assert.deepEqual(reviewRuns('me/app', 4, []).map(run => run.startedAt),
+    ['2026-12-01T08:00:00Z', '2026-12-01T09:00:00Z', '2026-12-01T10:00:00Z'])
+  assert.deepEqual(reviewRuns('me/app', 5, []), [])
+  assert.equal(storeProblem(), null)
 })

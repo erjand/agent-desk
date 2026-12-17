@@ -10,41 +10,39 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
-import type { Board, Row, RowAction, SystemLoad } from '../inbox/types'
+import type { Board, SystemLoad } from '../inbox/types'
 import { fetchBoard } from '../inbox/hooks/board.ts'
 import { gaugesOf, loadOf } from '../inbox/hooks/load.ts'
 import type { CpuTimes } from '../inbox/hooks/load.ts'
-import { announce, inOrder, listSection, listSortable, sortable } from '../inbox/hooks/moves.ts'
-import { budgetAmount, changeBudget, clearKey, MAX_KEY, readAccount, refreshAccount, setKey, switchAccount }
-  from './account.ts'
-import { agentLogOf } from './agent-log.ts'
-import { act, close, closeReasonOf, LIST_GROUPS, listPlace, place, REVIEW_ACTIONS, reviewAction, sortList, sortOrder }
-  from './card-actions.ts'
-import type { ReviewAction } from './card-actions.ts'
+import { announce } from '../inbox/hooks/moves.ts'
+import { readAccount, refreshAccount } from './account.ts'
+import { agentLogOf, choreLogOf } from './agent-log.ts'
 import { cardsOf } from './cards.ts'
-import { chatSnapshot, clearChat, contextOf, loadChat, MAX_MESSAGE, onChat, sendChat, stopChat }
-  from './chat.ts'
+import { chatSnapshot, loadChat, onChat } from './chat.ts'
 import { choreTextOf } from './chore-text.ts'
 import { codeDigest, codeNotice } from './code.ts'
 import { readCodexUsage, refreshCodexUsage } from './codex-usage.ts'
-import { commentSourceOf, editComment } from './comment-edit.ts'
-import { changeSchedule, choreInfoOf, pendingOf, readRepeats, runChore, SCHEDULE_BRANCH, scheduleRequest, stopChore,
-  withStarting } from './chores.ts'
+import { commentSourceOf } from './comment-edit.ts'
+import { choreInfoOf, pendingOf, readRepeats, SCHEDULE_BRANCH, withStarting } from './chores.ts'
 import { mergedRows } from './history.ts'
 import type { HistoryRow } from './history.ts'
-import { agentSlotsOf, changeHold, changeIssueRunner, changeSlots, changeUsageLimit, configAgentSlots, configGpuSlots,
-  DEFAULT_AGENT_SLOTS, gpuSlotsOf, holdStamp, isIssueRunner, issueRunnerOf, PROJECT_MODES, readHold, readIssueRunners,
-  readUsage, refreshClaudeUsage } from './hold.ts'
-import { createIssue, issueTemplate } from './issue-create.ts'
-import { deletable, deleteIssue } from './issue-delete.ts'
-import { editItem, sourceOf, tickTask } from './item-edit.ts'
-import { desks, HERE, host, loadStored } from './state.ts'
-import type { Desk, Loop } from './state.ts'
+import { agentSlotsOf, configAgentSlots, configGpuSlots, configWorktreeMode, DEFAULT_AGENT_SLOTS, gpuSlotsOf, holdStamp,
+  isIssueRunner, issueModelOf, issueRunnerOf, readHold, readIssueModels, readIssueRunners, readUsage,
+  refreshClaudeUsage, worktreeModeOf } from './hold.ts'
+import { issueTemplate } from './issue-create.ts'
+import { deletable } from './issue-delete.ts'
+import { sourceOf } from './item-edit.ts'
+import { logFallback, logRequest, messageOf, readCleanly, tracking } from './log.ts'
+import type { Named } from './log.ts'
+import { desks, HERE, host, loadStored, userName } from './state.ts'
+import type { Desk, Loop, Tone } from './state.ts'
 import { loopback, ownPeer, refusal } from './peer.ts'
 import { readResources } from './resources.ts'
-import { assetFile, checkLogPath, hovercardOf, issuePreviewOf, markdownOf, MAX_COMMENT, personOf, pictureOf,
-  pictureType, postComment, postLineComment, previewOf, relationsOf } from './review.ts'
-import type { Person } from './review.ts'
+import { assetFile, checkLogPath, hovercardOf, issuePreviewOf, meOf, pictureOf, pictureType, previewOf,
+  relationsOf } from './review.ts'
+import { reply, repliedWith, writeRoute } from './server-writes.ts'
+import { upload } from './upload.ts'
+import { inWebUnit, isCursor, web, webLog } from './web-service.ts'
 import { choreReviews, heldRuns, labelColors, lastEvent, mergedReviews, movedSince, reviewCosts, storedCheck,
   storeOpens, storeProblem } from './store.ts'
 
@@ -55,19 +53,18 @@ const PORT = Number(process.env.AGENT_DESK_WEB_PORT ?? 7480)
 const EVENTS_MS = 500
 const REREAD_MS = 60_000
 const LOAD_MS = 10_000
-// The largest request body a POST may send: a few short fields, or a comment of up to MAX_COMMENT characters.
+// The largest request body a POST may send: a few short fields, or a comment of up to review.ts's MAX_COMMENT
+// characters.
 const MAX_BODY = 131_072
-// The longest file path a line comment may name.
-const MAX_PATH = 4_096
-// The most agent slots the Runners sidebar's stepper may set for a project.
-const MAX_SLOTS = 20
 const CONFIG = process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config')
 const PROJECTS = join(CONFIG, 'agent-desk', 'projects')
 // The page's own files, the only paths served besides the API: app.js and the modules it imports.
 export const STATIC: Record<string, [string, string]> = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/app-anchor.js': ['app-anchor.js', 'text/javascript; charset=utf-8'],
   '/app-chat.js': ['app-chat.js', 'text/javascript; charset=utf-8'],
+  '/app-checks.js': ['app-checks.js', 'text/javascript; charset=utf-8'],
   '/app-chore.js': ['app-chore.js', 'text/javascript; charset=utf-8'],
   '/app-decisions.js': ['app-decisions.js', 'text/javascript; charset=utf-8'],
   '/app-delete.js': ['app-delete.js', 'text/javascript; charset=utf-8'],
@@ -80,6 +77,9 @@ export const STATIC: Record<string, [string, string]> = {
   '/app-history.js': ['app-history.js', 'text/javascript; charset=utf-8'],
   '/app-hovercard.js': ['app-hovercard.js', 'text/javascript; charset=utf-8'],
   '/app-item.js': ['app-item.js', 'text/javascript; charset=utf-8'],
+  '/app-links.js': ['app-links.js', 'text/javascript; charset=utf-8'],
+  '/app-log.js': ['app-log.js', 'text/javascript; charset=utf-8'],
+  '/app-merging.js': ['app-merging.js', 'text/javascript; charset=utf-8'],
   '/app-new-issue.js': ['app-new-issue.js', 'text/javascript; charset=utf-8'],
   '/app-order.js': ['app-order.js', 'text/javascript; charset=utf-8'],
   '/app-parts.js': ['app-parts.js', 'text/javascript; charset=utf-8'],
@@ -87,12 +87,16 @@ export const STATIC: Record<string, [string, string]> = {
   '/app-review.js': ['app-review.js', 'text/javascript; charset=utf-8'],
   '/app-runners.js': ['app-runners.js', 'text/javascript; charset=utf-8'],
   '/app-usage.js': ['app-usage.js', 'text/javascript; charset=utf-8'],
+  '/app-server.js': ['app-server.js', 'text/javascript; charset=utf-8'],
   '/app-state.js': ['app-state.js', 'text/javascript; charset=utf-8'],
   '/app.css': ['app.css', 'text/css; charset=utf-8'],
+  '/app-merging.css': ['app-merging.css', 'text/css; charset=utf-8'],
   '/app-chat.css': ['app-chat.css', 'text/css; charset=utf-8'],
   '/app-header.css': ['app-header.css', 'text/css; charset=utf-8'],
   '/app-detail.css': ['app-detail.css', 'text/css; charset=utf-8'],
+  '/app-diff.css': ['app-diff.css', 'text/css; charset=utf-8'],
   '/app-resources.css': ['app-resources.css', 'text/css; charset=utf-8'],
+  '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
   '/anthropic.svg': ['anthropic.svg', 'image/svg+xml'],
   '/openai.svg': ['openai.svg', 'image/svg+xml'],
   '/vendor/preact-htm.js': ['vendor/preact-htm.js', 'text/javascript; charset=utf-8'],
@@ -132,15 +136,7 @@ export function gpuGauges(csv: string): { text: string; color: string }[] {
   })
 }
 
-/** The rows of a board, across its sections. */
-function rowsOf(board: Board): Row[] {
-  return [board.runners, board.needs, board.queued, board.next, board.blocked, board.design, board.backlog,
-    board.ideas, board.merged].flat()
-}
-
 const clients = new Set<ServerResponse>()
-// The person the server acts as, as the store names them, beside the page's comment box.
-const me: Person = personOf('you')
 let load: SystemLoad | null = null
 // nvidia-smi's last reading, empty on a machine without it.
 let gpu = ''
@@ -169,14 +165,23 @@ let toldProblem: string | null = null
 let only: string[] = []
 
 /** Reads the projects file again, keeping the desks it still lists and adding new ones. */
-async function readDesks(): Promise<void> {
+export async function readDesks(): Promise<void> {
   const listed = servedProjects(parseProjects(await readFile(PROJECTS, 'utf8').catch(() => '')), only)
   const seen = new Set<string>()
   for (const { repo, path } of listed) {
-    let config: { title?: string; chores?: { every?: Record<string, number> }; slots?: unknown; issueRunner?: unknown }
+    let config: { title?: string; chores?: { every?: Record<string, number> }; slots?: unknown; issueRunner?: unknown;
+      worktree?: unknown }
+    const file = join(path, '.agent-desk.json')
     try {
-      config = JSON.parse(await readFile(join(path, '.agent-desk.json'), 'utf8'))
-    } catch {
+      config = JSON.parse(await readFile(file, 'utf8'))
+      readCleanly(file)
+    } catch (error) {
+      // A project without a config isn't set up yet, which needs no entry.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        readCleanly(file)
+      } else {
+        logFallback(file, `skipped project ${repo}: couldn't read ${file}: ${messageOf(error)}`)
+      }
       continue
     }
     const [owner = '', id = repo] = repo.split('/')
@@ -186,7 +191,7 @@ async function readDesks(): Promise<void> {
       ? config.issueRunner : null
     const fields = { repo, owner, title: config.title ?? id, main: path, issueRunner,
       chores: Object.keys(config.chores?.every ?? {}), agentSlots: configAgentSlots(config),
-      gpuSlots: configGpuSlots(config) }
+      gpuSlots: configGpuSlots(config), worktreeMode: configWorktreeMode(config) }
     if (desk) {
       Object.assign(desk, fields)
     } else {
@@ -212,22 +217,27 @@ function effectiveIssueRunner(desk: Desk, saved: Record<string, unknown>) {
 function snapshot(): unknown {
   const all = [...desks.values()].sort((a, b) => a.title.localeCompare(b.title))
   const savedRunners = readIssueRunners()
+  const savedModels = readIssueModels()
   return {
     desks: all.map(desk => ({ id: desk.id, repo: desk.repo, title: desk.title, owner: desk.owner, board: desk.board,
       cards: desk.board && desk.board.error === null ? cardsOf(desk.id, desk.board) : [], labels: desk.labels,
       repeats: readRepeats(desk.repo), choreInfo: choreInfoOf(desk), schedule: pendingOf(desk),
       agentSlots: agentSlotsOf(desk.repo, desk.agentSlots ?? DEFAULT_AGENT_SLOTS),
       gpuSlots: gpuSlotsOf(desk.repo, desk.gpuSlots ?? null),
+      worktreeMode: worktreeModeOf(desk.repo, desk.worktreeMode ?? 'worktrees'),
       issueRunner: effectiveIssueRunner(desk, savedRunners),
+      issueModel: { ...issueModelOf(desk.repo, savedModels), default: desk.defaultModel ?? null },
       refreshing: desk.refreshing })),
     gauges: [...load === null ? [] : gaugesOf(load), ...gpuGauges(gpu)],
     hold: readHold(),
     usage: readUsage(),
     codexUsage: readCodexUsage(),
     account: readAccount(),
-    me,
+    // The person the server acts as, as the store names them, with the name they gave the page.
+    me: meOf(userName()),
     store: storeProblem(),
     code: codeNotice(codeStarted, codeNow),
+    web,
   }
 }
 
@@ -251,9 +261,13 @@ onChat(patch => {
   }
 })
 
-function toast(text: string): void {
+/**
+ * Sends `text` to each page as a toast. Its `tone` colors the toast's left edge: green for success, red for an error,
+ * and blue for a notice.
+ */
+function toast(text: string, tone: Tone = 'info'): void {
   for (const client of clients) {
-    send(client, 'toast', { text })
+    send(client, 'toast', { text, tone })
   }
 }
 
@@ -262,7 +276,7 @@ function toast(text: string): void {
  * board read after it shows it.
  */
 function fail(desk: Desk, text: string): void {
-  toast(`${desk.title}: ${text}`)
+  toast(`${desk.title}: ${text}`, 'error')
 }
 
 /** Reads a project's board again and publishes it, showing the project as refreshing meanwhile. */
@@ -285,30 +299,41 @@ export async function rebuild(desk: Desk): Promise<void> {
   const mine = ++desk.refreshes
   let fetched: Board
   try {
-    // The model table changes only with the project's config or models.py, so it's read when those files change.
+    // The model table changes only with the project's config, models.py, or the model override a Claude Code project
+    // takes from hold.json, so it's read when one of those changes.
     const config = join(desk.main, '.agent-desk.json')
-    const modelsFor = (await Promise.all([config, MODELS].map(path => stat(path).then(info => info.mtimeMs, () => 0))))
-      .join(':')
-    const [board, models] = await Promise.all([
+    const override = effectiveIssueRunner(desk, readIssueRunners()).effective === 'claude'
+      ? issueModelOf(desk.repo).override : null
+    const modelsFor = [...await Promise.all([config, MODELS].map(path => stat(path).then(info => info.mtimeMs, () => 0))),
+      override ?? ''].join(':')
+    // The agent model without the override is the project's default, which the page's model dropdown names.
+    const fresh = modelsFor !== desk.modelsFor
+    const [board, models, agent] = await Promise.all([
       fetchBoard(host, { root: desk.main, main: desk.main }),
-      modelsFor === desk.modelsFor ? Promise.resolve(null)
-        : host.run(['python3', '-B', MODELS, config, 'table', ...desk.chores], desk.main)])
+      fresh ? host.run(['python3', '-B', MODELS, config, ...override ? ['--model', override] : [], 'table',
+        ...desk.chores], desk.main) : Promise.resolve(null),
+      fresh ? host.run(['python3', '-B', MODELS, config, 'agent'], desk.main) : Promise.resolve(null)])
     fetched = board
     desk.labels = labelColors(desk.repo)
     const prs = choreReviews(desk.repo)
     desk.chorePrs = Object.fromEntries(prs.map(pr => [pr.number, pr.state]))
     desk.schedulePr = prs.find(pr => pr.branch === SCHEDULE_BRANCH && pr.state === 'OPEN')?.number ?? null
     try {
-      if (models) {
+      if (models && agent !== null) {
         desk.models = JSON.parse(models)
+        desk.defaultModel = agent.split('\n')[0] ?? ''
         desk.modelsFor = modelsFor
+        readCleanly(`models ${desk.repo}`)
       }
-    } catch {
+    } catch (error) {
       // A table Python couldn't print leaves the last one, and the next read tries it again.
+      logFallback(`models ${desk.repo}`,
+        `kept the last model table of ${desk.repo}: couldn't read the new one: ${messageOf(error)}`)
     }
   } catch (error) {
+    logFallback(`board ${desk.repo}`, `couldn't read the board of ${desk.repo}: ${messageOf(error)}`)
     fetched = { at: '', runners: [], needs: [], design: [], designTotal: 0, queued: [], next: [], blocked: [],
-      backlog: [], ideas: [], merged: [], chores: [], error: `The board couldn't be read: ${String(error)}` }
+      backlog: [], ideas: [], merged: [], chores: [], error: `Couldn't read the board: ${String(error)}` }
   } finally {
     if (mine === desk.refreshes) {
       desk.refreshing = false
@@ -321,10 +346,11 @@ export async function rebuild(desk: Desk): Promise<void> {
     ? withStarting(fetched, desk.starting, Date.now()) : fetched
   desk.at = Date.now()
   if (fetched.error === null) {
+    readCleanly(`board ${desk.repo}`)
     const watched = [...desk.board.needs, ...desk.board.design]
     const before = desk.known
     for (const row of before === null ? [] : watched.filter(one => !before.has(one.key))) {
-      toast(`${desk.title}: ${announce(row)}`)
+      toast(`${desk.title}: ${announce(row)}`, 'info')
     }
     desk.known = new Set(watched.map(row => row.key))
   }
@@ -444,11 +470,6 @@ function watch(): void {
   }
 }
 
-/** Whether a line comment's path names a file plainly: not empty, not too long, and on one line. */
-function plainPath(path: unknown): path is string {
-  return typeof path === 'string' && path !== '' && path.length <= MAX_PATH && !/[\0\n\r]/.test(path)
-}
-
 // lib/models.py, which picks each run's model and effort.
 const MODELS = join(HERE, '..', 'lib', 'models.py')
 // The longest span the History column asks for.
@@ -480,12 +501,27 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown> | nul
   }
 }
 
-function reply(res: ServerResponse, status: number, data?: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json' })
-  res.end(data === undefined ? '' : JSON.stringify(data))
+/**
+ * Answers a request from the page. A write, a POST under /api/, that it answers with an error logs an entry, with the
+ * error of the last command that failed while it ran.
+ */
+export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const path = new URL(req.url ?? '/', 'http://localhost').pathname
+  if (req.method !== 'POST' || !path.startsWith('/api/')) {
+    await route(req, res)
+    return
+  }
+  await tracking(async failed => {
+    const named = await route(req, res)
+    const answer = repliedWith(res)
+    if (answer !== undefined && answer.status >= 400) {
+      logRequest('POST', path, named ?? {}, answer.status, answer.error, failed)
+    }
+  })
 }
 
-export async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** Answers a request, and returns what a write names: its project, item, and card, as the page sent them. */
+async function route(req: IncomingMessage, res: ServerResponse): Promise<Named | undefined> {
   // The page loads nothing from elsewhere, pictures included, and no other page may frame it to steer a click onto
   // Merge.
   res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self'; frame-ancestors 'none'")
@@ -558,7 +594,7 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
     const shown = asked('desks').split(',').flatMap(id => desks.get(id) ?? [])
     if (!Number.isFinite(since) || !Number.isFinite(until) || until <= since
       || until - since > HISTORY_DAYS * 86_400_000) {
-      reply(res, 400, { error: `a span of up to ${HISTORY_DAYS} days` })
+      reply(res, 400, { error: `the span can be up to ${HISTORY_DAYS} days` })
       return
     }
     reply(res, 200, { rows: shown.flatMap(desk => historyOf(desk, since, until)) })
@@ -591,9 +627,20 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
       res.end(log)
     }
   } else if (req.method === 'GET' && path === '/api/log') {
+    // An issue's newest agent session by its `number`, or a running chore's by its `run`.
     const desk = desks.get(asked('desk'))
-    const log = desk && /^\d+$/.test(asked('number')) ? await agentLogOf(desk, Number(asked('number'))) : null
-    reply(res, log ? 200 : 404, log ?? { error: 'no agent session ran for this issue here' })
+    const log = !desk ? null : /^\d+$/.test(asked('number')) ? await agentLogOf(desk, Number(asked('number')))
+      : /^\d+$/.test(asked('run')) ? await choreLogOf(desk, Number(asked('run'))) : null
+    reply(res, log ? 200 : 404, log ?? { error: 'no agent session ran for this issue or chore here' })
+  } else if (req.method === 'GET' && path === '/api/web-log') {
+    // The service's journal for the Server dialog: its last lines, or with `after` the lines since that cursor.
+    const after = asked('after')
+    if (!web.service || (after && !isCursor(after))) {
+      reply(res, web.service ? 400 : 409, { error: web.service ? 'bad cursor' : 'the web server runs in a terminal' })
+      return
+    }
+    const log = await webLog(argv => host.run(argv), after || null)
+    reply(res, log ? 200 : 502, log ?? { error: 'journalctl couldn\'t read the log' })
   } else if (req.method === 'GET' && path === '/api/asset') {
     const desk = desks.get(asked('desk'))
     const type = pictureType(asked('ref'), asked('path'))
@@ -617,304 +664,22 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
   } else if (req.method === 'POST' && path === '/api/account-key' && !loopback(req.socket.remoteAddress)) {
     // The key may cross no network, so the server reads none from another address, not even its body.
     reply(res, 403, { error: 'the server takes an API key only from this machine' })
+  } else if (req.method === 'POST' && path === '/api/upload') {
+    // A picture pasted into a Markdown box, which carries a body larger than MAX_BODY allows.
+    const done = await upload(req)
+    reply(res, done.status, done.data)
+    return { desk: done.desk }
   } else if (req.method === 'POST' && path.startsWith('/api/')) {
     const sent = await body(req)
-    const desk = desks.get(String(sent?.desk ?? ''))
     if (sent === null) {
       reply(res, 400, { error: 'bad request' })
-    } else if (path === '/api/hold' && ['running', 'manual', 'held', 'resume'].includes(String(sent.state))) {
-      // Auto, Manual, and Hold act on the project named, or on every project when none is; Resume acts on every
-      // project.
-      reply(res, 202)
-      void changeHold(loop, String(sent.state), PROJECT_MODES.has(String(sent.state)) ? desk : undefined)
-    } else if (path === '/api/slots') {
-      // The Runners sidebar's steppers set a project's agent or gpu slots, as `{ agent: n }` or `{ gpu: n }`, and each
-      // Reset drops its kind's override, as `{ reset: 'agent' }` or `{ reset: 'gpu' }`, the way `agent-desk slots`
-      // does from a shell. A gpu count stays at or under the agent count.
-      if (desk === undefined) {
-        reply(res, 404, { error: 'no such project' })
-        return
-      }
-      const kind = sent.gpu !== undefined || sent.reset === 'gpu' ? 'gpu' : 'agent'
-      const agents = agentSlotsOf(desk.repo, desk.agentSlots ?? DEFAULT_AGENT_SLOTS)
-      const most = kind === 'gpu' ? agents.count : MAX_SLOTS
-      const reset = sent.reset === true || sent.reset === kind
-      if (!reset && !(Number.isInteger(sent[kind]) && Number(sent[kind]) >= 0 && Number(sent[kind]) <= most)) {
-        reply(res, 400, { error: `${kind} slots are a whole number from 0 to ${most}` })
-        return
-      }
-      const done = await changeSlots(loop, desk, kind, reset ? null : Number(sent[kind]))
-      reply(res, done ? 200 : 502, done ? { agent: agentSlotsOf(desk.repo, desk.agentSlots ?? DEFAULT_AGENT_SLOTS),
-        gpu: gpuSlotsOf(desk.repo, desk.gpuSlots ?? null) } : { error: 'the slots command failed' })
-    } else if (path === '/api/issue-runner') {
-      const targets = sent.all === true && sent.desk === undefined ? [...desks.values()] : desk ? [desk] : []
-      if (targets.length === 0) {
-        reply(res, 404, { error: 'no such project' })
-        return
-      }
-      const runner = sent.runner
-      if (runner !== 'default' && !isIssueRunner(runner)) {
-        reply(res, 400, { error: 'choose Claude Code, Codex, Local, or the project default' })
-        return
-      }
-      const done = await changeIssueRunner(loop, targets, runner)
-      if (done && clients.size > 0) {
-        refreshQuotas()
-      }
-      reply(res, done ? 200 : 502, done ? undefined : { error: 'could not save the issue runner' })
-    } else if (path === '/api/usage-limit') {
-      // One weekly usage limit covers every project, so the page names none: on at a whole percentage, or off.
-      const percent = sent.percent
-      if (typeof sent.on !== 'boolean' || (sent.on && !(Number.isInteger(percent) && Number(percent) >= 0
-        && Number(percent) <= 100))) {
-        reply(res, 400, { error: 'the weekly usage limit is a whole percentage from 0 to 100' })
-        return
-      }
-      const done = await changeUsageLimit(loop, sent.on, sent.on ? Number(percent) : undefined)
-      reply(res, done ? 200 : 502, done ? readUsage() : { error: 'the usage limit command failed' })
-    } else if (path === '/api/account') {
-      // One account covers every project, so the page names none: `subscription` or `api`.
-      if (sent.account !== 'subscription' && sent.account !== 'api') {
-        reply(res, 400, { error: 'the account is subscription or api' })
-        return
-      }
-      const refused = await switchAccount(loop, sent.account)
-      reply(res, refused === null ? 200 : 409, refused === null ? readAccount() : { error: refused })
-    } else if (path === '/api/account-key') {
-      // `{ key }` saves a key and `{ clear: true }` removes it. The key goes to lib/account.py's standard input alone,
-      // and neither the answer nor the log holds it: a refusal says why in words of the script's or the server's own.
-      const clear = sent.clear === true
-      if (!clear && (typeof sent.key !== 'string' || sent.key.trim() === '' || sent.key.length > MAX_KEY)) {
-        reply(res, 400, { error: `an API key is text of up to ${MAX_KEY} characters` })
-        return
-      }
-      const refused = clear ? await clearKey(loop) : await setKey(loop, String(sent.key))
-      reply(res, refused === null ? 200 : 400, refused === null ? readAccount() : { error: refused })
-    } else if (path === '/api/api-budget') {
-      // The monthly API budget: on at a positive number of dollars, or off, keeping its amount.
-      if (typeof sent.on !== 'boolean' || (sent.on && !budgetAmount(sent.dollars))) {
-        reply(res, 400, { error: 'the API budget is a positive number of dollars, with at most two decimals' })
-        return
-      }
-      const refused = await changeBudget(loop, sent.on, sent.on ? Number(sent.dollars) : undefined)
-      reply(res, refused === null ? 200 : 502, refused === null ? readAccount() : { error: refused })
-    } else if (path === '/api/refresh') {
-      reply(res, 202)
-      void (desk ? refresh(desk) : refreshAll())
-    } else if (path === '/api/chat') {
-      // A message for the chat, with what the page has selected, which must name a served project's issue or review.
-      const context = contextOf(sent.context)
-      if (typeof sent.text !== 'string' || sent.text.trim() === '' || sent.text.length > MAX_MESSAGE
-        || context === undefined) {
-        reply(res, 400, { error: 'a chat message is text, with the selected issue or review or none' })
-        return
-      }
-      const refused = await sendChat(sent.text.trim(), context)
-      reply(res, refused === null ? 202 : 409, refused === null ? {} : { error: refused })
-    } else if (path === '/api/chat-stop') {
-      stopChat()
-      reply(res, 200, {})
-    } else if (path === '/api/chat-clear') {
-      await clearChat()
-      reply(res, 200, {})
-    } else if (desk === undefined) {
-      reply(res, 404, { error: 'no such project' })
-    } else if (path === '/api/act') {
-      // The page names a row and an action; the row comes from the board here, and the action must be one it offers.
-      const action = String(sent.action) as RowAction
-      const row = desk.board ? rowsOf(desk.board).find(one => one.key === sent.key) : undefined
-      if (row === undefined || !row.actions.includes(action)) {
-        reply(res, 409, { error: 'that row has moved; refresh' })
-        return
-      }
-      // A close from the comment box carries a reason and a comment, which the store writes together, and waits for
-      // the store, so the box keeps its text when the close fails. A close as a duplicate names an issue the project
-      // has, or the server refuses it with the reason.
-      if (action === 'close' && (sent.reason !== undefined || sent.comment !== undefined)) {
-        const asked = closeReasonOf(desk, row, sent.reason, sent.duplicateOf)
-        if ('error' in asked) {
-          reply(res, 400, asked)
-          return
-        }
-        const comment = typeof sent.comment === 'string' && sent.comment.length <= MAX_COMMENT ? sent.comment.trim()
-          : ''
-        const done = await close(loop, desk, row, asked.reason, comment || undefined)
-        reply(res, done ? 200 : 502, done ? {} : { error: 'the store refused the close' })
-        void refresh(desk)
-        return
-      }
-      reply(res, 202)
-      void act(loop, desk, row, action)
-    } else if (path === '/api/place') {
-      // A drop names a queued or waiting issue's row, which offers Move Up or Move Down, and its new place from 1.
-      const row = desk.board ? desk.board.queued.find(one => one.key === sent.key) : undefined
-      const to = Number(sent.to)
-      if (row === undefined || !inOrder(row) || !row.actions.some(one => one === 'up' || one === 'down')) {
-        reply(res, 409, { error: 'that row has moved; refresh' })
-        return
-      }
-      if (!Number.isInteger(to) || to < 1) {
-        reply(res, 400, { error: 'a place counts from 1' })
-        return
-      }
-      reply(res, 202)
-      void place(loop, desk, row, to)
-    } else if (path === '/api/sort-order') {
-      // The Queued heading's Sort button, for a project whose board shows two or more queued or waiting issues.
-      if (!desk.board || !sortable(desk.board.queued)) {
-        reply(res, 409, { error: 'that order has changed; refresh' })
-        return
-      }
-      reply(res, 202)
-      void sortOrder(loop, desk)
-    } else if (path === '/api/list-place') {
-      // A drop names an issue's row in Open, Blocked, Needs Design, Backlog, or Ideas, which offers Move Up or Move
-      // Down, and the issue of the same section it lands right above, as `before`, or right below, as `after`.
-      const section = listSection({ key: String(sent.key) })
-      const rows = desk.board && section ? desk.board[section].filter(one => listSection(one) !== null) : []
-      const row = rows.find(one => one.key === sent.key)
-      const side = sent.before !== undefined ? 'before' : 'after'
-      const beside = Number(sent[side])
-      const named = [sent.before, sent.after].filter(one => one !== undefined).length
-      if (row === undefined || !row.actions.some(one => one === 'up' || one === 'down')) {
-        reply(res, 409, { error: 'that row has moved; refresh' })
-        return
-      }
-      if (named !== 1 || !Number.isInteger(beside) || beside === row.number) {
-        reply(res, 400, { error: 'a drop names one other issue to land before or after' })
-        return
-      }
-      if (!rows.some(one => one.number === beside)) {
-        reply(res, 409, { error: `#${beside} has moved; refresh` })
-        return
-      }
-      reply(res, 202)
-      void listPlace(loop, desk, row, side === 'before' ? { before: beside } : { after: beside })
-    } else if (path === '/api/sort-list') {
-      // A Sort button on the Open, Blocked, Needs Design, Backlog, or Ideas heading, for a project whose board shows
-      // two or more of the section's issues in the list order.
-      const group = Object.hasOwn(LIST_GROUPS, String(sent.group)) ? LIST_GROUPS[String(sent.group)] : undefined
-      if (group === undefined) {
-        reply(res, 400, { error: 'no such group' })
-        return
-      }
-      if (!desk.board || !listSortable(desk.board[group[0]])) {
-        reply(res, 409, { error: 'that order has changed; refresh' })
-        return
-      }
-      reply(res, 202)
-      void sortList(loop, desk, ...group)
-    } else if (path === '/api/chore' && typeof sent.name === 'string') {
-      const times = sent.times === 'forever' ? 'forever'
-        : Number.isInteger(sent.times) && Number(sent.times) >= 1 && Number(sent.times) <= 99 ? String(sent.times) : '1'
-      reply(res, 202)
-      void runChore(loop, desk, sent.name, times)
-    } else if (path === '/api/chore-stop' && typeof sent.name === 'string') {
-      reply(res, 202)
-      void stopChore(loop, desk, sent.name).then(publish)
-    } else if (path === '/api/chore-schedule' && typeof sent.name === 'string') {
-      // A schedule change goes through a PR, which the page waits for.
-      const change = scheduleRequest(sent)
-      const skill = sent.name
-      if (typeof change === 'string') {
-        reply(res, 400, { error: change })
-      } else if (!desk.chores.includes(skill)) {
-        reply(res, 404, { error: `no chore named ${sent.name}` })
-      } else {
-        const done = await changeSchedule(desk, skill, change).catch((error: unknown) => String(error instanceof Error
-          ? error.message : error))
-        // The page shows the answer: a failure in the schedule's dialog, and the PR it opened in a toast.
-        if (typeof done === 'string') {
-          reply(res, 502, { error: done })
-        } else {
-          desk.schedulePr = done.pr
-          reply(res, 200, done)
-        }
-      }
-    } else if (path === '/api/line-comment') {
-      const number = Number(sent.number)
-      const line = Number(sent.line)
-      const head = typeof sent.head === 'string' ? sent.head : null
-      if (!Number.isInteger(number) || number < 1 || !Number.isInteger(line) || line < 1 || !plainPath(sent.path)
-        || typeof sent.text !== 'string' || sent.text.trim() === '' || sent.text.length > MAX_COMMENT) {
-        reply(res, 400, { error: 'a line comment names a file, a line, and its text' })
-        return
-      }
-      // A review that is merged or closed, a file its diff doesn't change, or a head that isn't one of its commits
-      // takes no line comment.
-      const posted = await postLineComment(desk, number, sent.path, line, head, sent.text)
-      reply(res, 'error' in posted ? posted.status : 201, 'error' in posted ? { error: posted.error }
-        : { comment: posted })
-    } else if (path === '/api/task') {
-      if (!Number.isInteger(sent.task) || typeof sent.checked !== 'boolean' || typeof sent.version !== 'string') {
-        reply(res, 400, { error: 'a tick names a task, whether it is checked, and the description\'s version' })
-        return
-      }
-      const done = await tickTask(desk, Number(sent.number), Number(sent.task), sent.checked, sent.version)
-      if ('error' in done) {
-        reply(res, done.status, { error: done.error })
-        return
-      }
-      reply(res, 200, done)
-      void refresh(desk)
-    } else if (path === '/api/edit') {
-      const done = await editItem(desk, Number(sent.number), sent)
-      if ('error' in done) {
-        reply(res, done.status, { error: done.error })
-        return
-      }
-      reply(res, 200, done)
-      void refresh(desk)
-    } else if (path === '/api/comment-edit') {
-      // A comment's new text from its Edit, which the store takes only on a comment you wrote and didn't send.
-      const done = await editComment(desk, sent)
-      if ('error' in done) {
-        reply(res, done.status, { error: done.error })
-        return
-      }
-      reply(res, 200, done)
-      void refresh(desk)
-    } else if (path === '/api/issue-create') {
-      // The New Issue form's issue, which the page selects once the board it reads after shows it.
-      const done = await createIssue(desk, sent)
-      if ('error' in done) {
-        reply(res, done.status, { error: done.error })
-        return
-      }
-      reply(res, 201, done)
-      void refresh(desk)
-    } else if (path === '/api/issue-delete') {
-      // A delete the page's dialog confirmed, which the store refuses for an issue with work behind it.
-      const done = await deleteIssue(desk, sent)
-      if ('error' in done) {
-        reply(res, done.status, { error: done.error })
-        return
-      }
-      reply(res, 200, done)
-      void refresh(desk)
-    } else if (path === '/api/review' && REVIEW_ACTIONS.includes(sent.action as ReviewAction)) {
-      const text = typeof sent.text === 'string' ? sent.text : ''
-      const done = text.length > MAX_COMMENT ? { status: 400, data: { error: 'that comment is too long' } }
-        : await reviewAction(loop, desk, Number(sent.number), sent.action as ReviewAction, text)
-      reply(res, done.status, done.data)
-    } else if ((path === '/api/comment' || path === '/api/markdown') && typeof sent.text === 'string'
-      && sent.text.trim() !== '' && sent.text.length <= MAX_COMMENT) {
-      if (path === '/api/markdown') {
-        reply(res, 200, { html: markdownOf(desk, sent.text) })
-        return
-      }
-      // `toAgent` sends the comment to the agent, as an open issue's box offers, and the store puts @agent in front of
-      // a text without the mention.
-      const number = Number(sent.number)
-      const posted = Number.isInteger(number) && number > 0
-        ? await postComment(desk, number, sent.text, sent.toAgent === true) : null
-      if (posted !== null && 'error' in posted) {
-        reply(res, posted.status, { error: posted.error })
-      } else {
-        reply(res, posted ? 201 : 502, posted ? { comment: posted } : { error: 'the store refused the comment' })
-      }
     } else {
-      reply(res, 404, { error: 'not found' })
+      await writeRoute(res, path, sent, loop, () => {
+        if (clients.size > 0) {
+          refreshQuotas()
+        }
+      })
+      return sent
     }
   } else {
     reply(res, 404, { error: 'not found' })
@@ -923,11 +688,13 @@ export async function handle(req: IncomingMessage, res: ServerResponse): Promise
 
 if (import.meta.main) {
   codeStarted = await codeDigest(CHECKOUT)
+  web.service = inWebUnit(await readFile('/proc/self/cgroup', 'utf8').catch(() => ''))
   only = process.argv.slice(2)
   const listed = parseProjects(await readFile(PROJECTS, 'utf8').catch(() => ''))
   const missing = only.filter(repo => !servedProjects(listed, [repo]).length)
   if (missing.length) {
-    console.error(`agent-desk: ${missing.join(', ')} not in ${PROJECTS}; run agent-desk install in its checkout.`)
+    console.error(`agent-desk: ${missing.join(', ')} ${missing.length === 1 ? 'isn\'t' : 'aren\'t'} in ${PROJECTS}.`
+      + ' Run `agent-desk install` in its checkout.')
     process.exit(2)
   }
   await loadStored()

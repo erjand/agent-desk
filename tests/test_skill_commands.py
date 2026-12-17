@@ -78,8 +78,7 @@ class SkillCommandsTest(unittest.TestCase):
         # The search found the commands the skills are known to give, so a change to how they're written can't leave
         # this test checking nothing.
         for one in ("issue view", "issue list", "issue create", "issue comment", "issue edit", "review list",
-                    "review view", "review create", "review comment", "review edit", "review checks",
-                    "review ready"):
+                    "review view", "review create", "review comment", "review edit", "review ready"):
             self.assertIn(one, checked)
 
     def test_every_skill_json_field_exists(self):

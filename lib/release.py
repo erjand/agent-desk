@@ -5,7 +5,7 @@
 A run that was cancelled or timed out, or one whose script failed, never reaches the
 report work-issue posts, so the issue would stay `in-progress` with no agent behind it. This moves it back to `open`,
 unless the issue's review is still open, posts that the run ended and how, and hands the serial slot on. A failed run
-from the `agent-ready` label whose agent never started goes back to `queued` with a new run request, once, so it runs
+from the `agent-ready` label whose agent didn't start goes back to `queued` with a new run request, once, so it runs
 again; a second such failure in a row leaves the issue for the user. A run that already posted its report, or stopped
 for a decision with `needs-design`, has nothing to release. With --discussion, for a discussion run of an idea, it
 only posts how the run ended: the issue keeps its state, holds no serial slot, and no run starts again.
@@ -100,7 +100,7 @@ def plan(issue, outcome, status, comments, unit, event="", open_pr=False, reply_
         if error:
             note += f" Its last line: `{error}`"
         if retry:
-            note += f"\n\nThe agent never started, so agent-desk {RETRY} to run it once more."
+            note += f"\n\nThe agent didn't start, so agent-desk {RETRY} to run it once more."
         elif holding:
             note += "\n\nagent-desk took `in-progress` off. Label the issue `agent-ready` to run it again."
         issue_note = f"The agent run on feedback from #{reply_pr} failed{link}."

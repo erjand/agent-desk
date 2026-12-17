@@ -7,15 +7,27 @@ demo port="7481":
     #!/usr/bin/env bash
     set -euo pipefail
     root=$(mktemp -d -t agent-desk-demo-XXXXXX)
+    trap 'rm -rf "$root"' EXIT
     node web/demo.ts "$root" >/dev/null
     echo "The demo desk is in $root."
     export XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" AGENT_DESK_TRANSCRIPTS="$root/transcripts"
     export PATH="$root/bin:$PATH" CLAUDE_CONFIG_DIR="$root/claude"
-    export AGENT_DESK_WEB_PORT={{port}}
-    exec node web/server.ts
+    export AGENT_DESK_WEB_PORT={{port}} AGENT_DESK_DEMO_SERVICE=1
+    # The server runs beside the script, so a stop sent to the script stops the server and then removes the folder.
+    node web/server.ts &
+    server=$!
+    trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; rm -rf "$root"' EXIT
+    trap 'exit 143' TERM HUP
+    trap 'exit 130' INT
+    wait "$server"
 
 # Run every test suite: the scripts' Python tests, the inbox pane's, the web page's, shellcheck on the scripts, and gitleaks
 test: && shellcheck gitleaks
+    python3 -B scripts/test_tmp.py {{just_executable()}} suites
+
+# Run the Python, pane, and web suites, which `just test` runs in a temporary folder of their own
+[private]
+suites:
     python3 -B scripts/run_tests.py
     claude plugin test inbox
     node --test web/*.test.ts

@@ -10,9 +10,13 @@
 # `--min-free-vram` writes to gpu-min-free-vram beside it, 7 GB by default, and 0 turns the check off. Without a
 # reading from nvidia-smi, it takes slot 1 only. --exclusive holds every slot whatever VRAM is free, for timed
 # benchmarks: slots 1 to the count and every other slot's lock file in the lock folder, so a caller that still counts
-# more slots can't render beside it. The command's exit status becomes this script's. `agent-desk gpu slots` prints
-# the count, the VRAM threshold with the VRAM free now, and who holds each slot, whether exclusive or shared, and for
-# how long, marking an exclusive hold past 45 minutes or a shared one past 30 as long.
+# more slots can't render beside it. While a game runs, as lib/gpu_games.py finds games from nvidia-smi and the
+# gpu-games list beside gpu-slots, an exclusive call waits before it takes the queue, so shared calls go on, and it
+# checks again every 10 seconds, or each AGENT_DESK_GPU_POLL seconds. A game that starts while it waits for its slots
+# sends it back to wait once it has them. The command's exit status becomes this script's. `agent-desk gpu slots`
+# prints the count, the VRAM threshold with the VRAM free now, who holds each slot, whether exclusive or shared, and
+# for how long, marking an exclusive hold past 45 minutes or a shared one past 30 as long, and each exclusive call that
+# waits for a game.
 #
 # Each slot is a lock file in $XDG_RUNTIME_DIR/agent-desk/, shared by every project and checkout. Every command passes
 # through the queue lock to reach the slots, and keeps the queue until it holds its slots, so commands that start while
@@ -30,22 +34,23 @@
 # whether it is exclusive, when it asked for its slots, got them, and released them, and who held them when it had to
 # wait. The release is recorded as this script exits, on a signal too; a call killed outright leaves its record open,
 # and no total counts it. A record that fails is skipped, so the command runs whatever the store says.
-#   agent-desk gpu status
-# prints what `agent-desk gpu slots` prints, then the last day's waits by checkout.
+#   agent-desk gpu status [--hours <n>] [--json]
+# prints what `agent-desk gpu slots` prints, then the last day's waits by checkout, and the time the slots were held in
+# it by checkout and by project. --hours sets the window, and --json prints the waits and holds as data in place of it
+# all.
 set -euo pipefail
 
-# Bash reads a running script as it goes, so the work sits in a function bash reads whole before it runs: a
-# file replaced under a running job can't change what the job runs next.
 gpu_main() {
     usage() {
         echo "usage: agent-desk gpu [--exclusive] -- <command> [args...]" >&2
         echo "       agent-desk gpu slots [<n>] [--min-free-vram <GB>]" >&2
-        echo "       agent-desk gpu status" >&2
+        echo "       agent-desk gpu status [--hours <n>] [--json]" >&2
         exit 2
     }
     here=${BASH_SOURCE[0]%/*}
     setting=${XDG_STATE_HOME:-$HOME/.local/state}/agent-desk/gpu-slots
     vram_setting=${setting%/*}/gpu-min-free-vram
+    games_setting=${setting%/*}/gpu-games
     locks=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-desk
     if [[ ${1:-} == slots ]]; then
         shift
@@ -53,9 +58,21 @@ gpu_main() {
         return
     fi
     if [[ ${1:-} == status ]]; then
-        (($# == 1)) || usage
-        slots_main
-        python3 -B "$here/gpu_log.py" status
+        shift
+        local json=false options=()
+        while (($#)); do
+            case $1 in
+                --json) json=true options+=("$1"); shift ;;
+                --hours)
+                    (($# >= 2)) && gigabytes "$2" && [[ $2 =~ [1-9] ]] || usage
+                    options+=("$1" "$2")
+                    shift 2
+                    ;;
+                *) usage ;;
+            esac
+        done
+        [[ $json == true ]] || slots_main
+        python3 -B "$here/gpu_log.py" status --locks "$locks" "${options[@]}"
         return
     fi
     asked=$EPOCHREALTIME
@@ -64,12 +81,16 @@ gpu_main() {
     valid "$long_wait" || long_wait=900
     slot_poll=1
     vram_poll=3
+    game_poll=10
     if [[ ${AGENT_DESK_GPU_POLL:-} =~ ^[0-9]*\.?[0-9]+$ ]]; then
         slot_poll=$AGENT_DESK_GPU_POLL
         vram_poll=$AGENT_DESK_GPU_POLL
+        game_poll=$AGENT_DESK_GPU_POLL
     fi
     next_note=$((since + long_wait))
     held_file=
+    game_file=
+    playing=
     call=
     exclusive=false
     while (($#)); do
@@ -115,17 +136,27 @@ gpu_main() {
         ((count > 1)) || what="the GPU slot"
     fi
 
-    take -x "$queue"
-    held=()
-    if [[ $exclusive == true ]]; then
-        for fd in "${slots[@]}"; do
-            take -x "$fd"
-            held+=("$fd")
+    while :; do
+        [[ $exclusive == false ]] || wait_games
+        take -x "$queue"
+        held=()
+        if [[ $exclusive == true ]]; then
+            for fd in "${slots[@]}"; do
+                take -x "$fd"
+                held+=("$fd")
+            done
+        else
+            take_any
+            held+=("$got")
+        fi
+        # A game that started while the call waited for its slots sends it back to wait for the game.
+        if [[ $exclusive == false ]] || ! games; then
+            break
+        fi
+        for fd in "${slots[@]}" "$queue"; do
+            lock -u "$fd"
         done
-    else
-        take_any
-        held+=("$got")
-    fi
+    done
     exec {queue}>&-
     for fd in "${slots[@]}"; do
         [[ " ${held[*]} " == *" $fd "* ]] || exec {fd}>&-
@@ -212,6 +243,23 @@ slots_main() {
     done < <(present)
     ahead=$(holders "$locks/gpu.queue")
     [[ $ahead == nobody ]] || echo "next in line: $ahead"
+    game_waits
+}
+
+# Prints a line for each exclusive call that waits for a game to exit, from the gpu.game.<pid> files of running
+# processes, such as "bench waits for Wow.exe to exit, 12m".
+game_waits() {
+    local path pid since names cwd age
+    for path in "$locks"/gpu.game.*; do
+        pid=${path##*/gpu.game.}
+        valid "$pid" && [[ -e /proc/$pid ]] || continue
+        { read -r since names <"$path"; } 2>/dev/null || continue
+        valid "$since" && [[ -n $names ]] || continue
+        cwd=$(readlink "/proc/$pid/cwd") || continue
+        age=$((EPOCHSECONDS - since))
+        ((age >= 0)) || age=0
+        echo "${cwd##*/} waits for $names to exit, $(span "$age")"
+    done
 }
 
 # Sets count to the machine's slot count and from to where it came from: AGENT_DESK_GPU_SLOTS when it is set, then
@@ -399,18 +447,79 @@ waiting() {
 }
 
 # Once the call has waited long_wait seconds, and again each time it waits that long more, says on stderr who holds
-# the slots it waits for, with each holder's hold time, and who is next in line.
+# the slots it waits for, with each holder's hold time, and who is next in line. With game, it names the games it
+# waits on instead.
 still_waiting() {
     ((EPOCHSECONDS >= next_note)) || return 0
     local behind ahead locked_now
     while ((next_note <= EPOCHSECONDS)); do
         next_note=$((next_note + long_wait))
     done
+    if [[ ${1:-} == game ]]; then
+        echo "agent-desk gpu: still waiting for $playing to exit after $(span $((EPOCHSECONDS - since)))" >&2
+        return
+    fi
     locked_now=$(locked)
     behind=$(holders -t "${paths[@]}")
     ahead=$(holders "$locks/gpu.queue")
     [[ $ahead == nobody ]] || behind+="; next in line: $ahead"
     echo "agent-desk gpu: still waiting for $what after $(span $((EPOCHSECONDS - since))), held by: $behind" >&2
+}
+
+# Sets playing to the names of the games running now, as lib/gpu_games.py finds them, joined into a phrase such as
+# "Wow.exe and Diablo IV.exe", and returns 1 when none runs. It runs the check with every lock descriptor closed.
+games() {
+    local names=() i
+    mapfile -t names < <(
+        for fd in "$queue" "${slots[@]}"; do
+            exec {fd}>&-
+        done
+        python3 -B "$here/gpu_games.py" "$games_setting" 2>/dev/null
+    )
+    playing=
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        if ((i == 0)); then
+            playing=${names[i]}
+        elif ((i == ${#names[@]} - 1)); then
+            playing+=" and ${names[i]}"
+        else
+            playing+=", ${names[i]}"
+        fi
+    done
+    [[ -n $playing ]]
+}
+
+# While a game runs, says on stderr what the call waits on, again whenever the games change, and as still_waiting
+# says, and checks again every game_poll seconds. It keeps the games and when the wait began in gpu.game.<pid> in the
+# lock folder for `agent-desk gpu slots`, removes the file once no game runs, and removes the files of processes that
+# have exited. The first wait records the call as one held up by the games.
+wait_games() {
+    local said_games='' path pid
+    games || return 0
+    for path in "$locks"/gpu.game.*; do
+        pid=${path##*/gpu.game.}
+        if valid "$pid" && [[ ! -e /proc/$pid ]]; then
+            rm -f "$path" 2>/dev/null || true
+        fi
+    done
+    game_file=$locks/gpu.game.$$
+    trap released EXIT
+    if [[ $said == false ]]; then
+        said=true
+        call=$(note asked "$PWD" "$exclusive" "$asked" --held-by "$playing")
+    fi
+    while [[ -n $playing ]]; do
+        if [[ $playing != "$said_games" ]]; then
+            said_games=$playing
+            echo "agent-desk gpu: waiting for $playing to exit" >&2
+            write "$game_file" "$EPOCHSECONDS $playing" 2>/dev/null || true
+        fi
+        still_waiting game
+        sleep "$game_poll"
+        games || true
+    done
+    rm -f "$game_file" 2>/dev/null || true
+    game_file=
 }
 
 # Writes when the call took its slots, in epoch seconds, and whether it is exclusive to gpu.held.<pid> in the lock
@@ -428,12 +537,13 @@ mark_held() {
     write "$held_file" "$EPOCHSECONDS $exclusive" 2>/dev/null || held_file=
 }
 
-# Removes the call's gpu.held.<pid> file and records that the call released its slots, or stopped waiting for them,
-# as the script exits.
+# Removes the call's gpu.held.<pid> and gpu.game.<pid> files and records that the call released its slots, or stopped
+# waiting for them, as the script exits.
 # shellcheck disable=SC2329 # The EXIT trap runs it.
 released() {
     [[ -z $call ]] || note released "$call" "$EPOCHREALTIME"
     [[ -z $held_file ]] || rm -f "$held_file" 2>/dev/null || true
+    [[ -z $game_file ]] || rm -f "$game_file" 2>/dev/null || true
 }
 
 # Runs lib/gpu_log.py with every lock descriptor closed, so it holds no slot, and prints what it prints. A record that

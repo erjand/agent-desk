@@ -47,6 +47,27 @@ test('a rerun run leaves Needs You at once', () => {
   expect(moveToRetried(BOARD, failed).needs.some(one => one.key === 'failed-9')).toBe(false)
 })
 
+test('a review whose failed agent run was asked for again waits in Queued as going back to its PR', () => {
+  const row: Row = { key: 'pr-77', text: 'review  Hang the lamps  (agent run failed)', number: 77, pr: true, issue: 76,
+    url: 'https://example.test/77', title: 'Hang the lamps', state: 'review', note: 'agent run failed', rerun: -8,
+    actions: ['open', 'log', 'merge', 'retry'] }
+  const moved = moveToRetried({ ...BOARD, needs: [row, ...BOARD.needs] }, row)
+  expect(moved.needs).toEqual(BOARD.needs)
+  expect(moved.queued[0]).toMatchObject({ key: 'rerun-pr-77', note: 'going back to its PR', number: 77, issue: 76,
+    pr: true })
+  const conflicting = { ...row, state: 'conflicts' }
+  expect(moveToRetried({ ...BOARD, needs: [conflicting] }, conflicting).queued[0]?.note).toBe('fixing conflicts')
+})
+
+test('a review\'s row that tells of a failed run says so as a toast, and a stopped one names its issue', () => {
+  const row = { key: 'pr-77', text: '', number: 77, pr: true, issue: 76, actions: [] }
+  expect(announce({ ...row, note: 'auto-fix failed: test failed' })).toBe('PR #77 (#76): auto-fix failed')
+  expect(announce({ ...row, key: 'draft-77', note: 'agent run timed out' })).toBe('PR #77 (#76): agent run timed out')
+  expect(announce({ ...row, note: 'auto-fix in 5 min' })).toBe('PR #77 (#76) is ready for review')
+  expect(announce({ ...row, key: 'stopped-76', note: 'timed out' }))
+    .toBe("#76's agent stopped before its PR was ready")
+})
+
 test('a closed issue\'s card leaves the board at once', () => {
   const idea = BOARD.ideas[0] as Row
   const moved = moveToClosed(BOARD, idea)
@@ -58,7 +79,7 @@ test('a closed issue\'s card leaves the board at once', () => {
 test('a closed queued or waiting issue leaves Queued, and the issues left in the start order get their new moves', () => {
   const row = (key: string): Row => ({ key, text: key, number: Number(key.split('-')[1]),
     actions: ['open', 'to-open', 'close'] })
-  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (back to its PR)', number: 81, pr: true, actions: ['open'] }
+  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (going back to its PR)', number: 81, pr: true, actions: ['open'] }
   const ordered = [row('queued-1'), row('waiting-2'), row('queued-3')]
     .map((one, index) => ({ ...one, actions: withOrderMoves(one.actions, index, 3) }))
   const board = { ...BOARD, queued: [pr, ...ordered] }
@@ -114,7 +135,7 @@ test('an Open issue moved to Backlog leaves Open for the top of Backlog, with Mo
 test('a queued issue moved to Open leaves Queued for the top of Open, and a PR row with its number stays', () => {
   const queued: Row = { key: 'queued-81', text: 'Pack the tents', number: 81, title: 'Pack the tents',
     actions: ['open', 'to-open'] }
-  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (back to its PR)', number: 81, pr: true, actions: ['open'] }
+  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (going back to its PR)', number: 81, pr: true, actions: ['open'] }
   const moved = moveToOpen({ ...BOARD, queued: [queued, pr] }, queued)
   expect(moved.queued).toEqual([pr])
   expect(moved.next[0]).toMatchObject({ key: 'next-81', text: 'Pack the tents', number: 81, actions: OPEN_MOVES })
@@ -125,7 +146,7 @@ test('a queued or waiting issue moves up, down, or to the top or bottom of the s
   () => {
   const row = (key: string): Row => ({ key, text: key, number: Number(key.split('-')[1]),
     actions: ['open', 'to-open'] })
-  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (back to its PR)', number: 81, pr: true, actions: ['open'] }
+  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (going back to its PR)', number: 81, pr: true, actions: ['open'] }
   const ordered = [row('queued-1'), row('waiting-2'), row('queued-3')]
     .map((one, index) => ({ ...one, actions: withOrderMoves(one.actions, index, 3) }))
   const board = { ...BOARD, queued: [pr, ...ordered] }
@@ -158,7 +179,7 @@ test('a row offers Move Up and Move to Top unless first, and Move Down and Move 
 test('a queued or waiting issue moves to a place in the start order from 1, and a place past the end puts it last',
   () => {
   const row = (key: string): Row => ({ key, text: key, number: Number(key.split('-')[1]), actions: ['open'] })
-  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (back to its PR)', number: 81, pr: true, actions: ['open'] }
+  const pr: Row = { key: 'rerun-pr-81', text: 'Other  (going back to its PR)', number: 81, pr: true, actions: ['open'] }
   const ordered = [row('queued-1'), row('waiting-2'), row('queued-3'), row('queued-4')]
     .map((one, index) => ({ ...one, actions: withOrderMoves(one.actions, index, 4) }))
   const board = { ...BOARD, queued: [...ordered, pr] }
@@ -192,13 +213,13 @@ test('a PR sent back to fix its conflicts moves from Needs You to Queued as fixi
     number: 62, actions: ['open'] })
 })
 
-test('a draft sent back to fix its failed checks waits in Queued as back to its PR', () => {
+test('a draft sent back to fix its failed checks waits in Queued as going back to its PR', () => {
   const draft: Row = { key: 'draft-71', text: 'draft  Serve the drinks  (test failed: Drinks.cs:4: error)',
     number: 71, pr: true, issue: 70, url: 'https://example.test/71', title: 'Serve the drinks', state: 'draft',
     note: 'test failed: Drinks.cs:4: error', actions: ['open', 'fix'] }
   const moved = moveToFixing({ ...BOARD, needs: [draft, ...BOARD.needs] }, draft)
   expect(moved.needs).toEqual(BOARD.needs)
-  expect(moved.queued[0]).toMatchObject({ key: 'rerun-pr-71', text: 'Serve the drinks  (back to its PR)',
+  expect(moved.queued[0]).toMatchObject({ key: 'rerun-pr-71', text: 'Serve the drinks  (going back to its PR)',
     number: 71, issue: 70, pr: true })
 })
 
@@ -225,10 +246,11 @@ test('a draft marked ready shows in its place as a PR to review', () => {
 
 test('a PR queued to merge joins the end of the queue', () => {
   const queued: Row = { key: 'merging-70', text: 'Model rope  (checks running)', number: 70, pr: true,
-    note: 'checks running', actions: ['open'] }
+    note: 'checks running', merge: { rank: 1, state: 'merging' }, actions: ['open'] }
   const shown = moveToMerging({ ...BOARD, merging: [queued] }, BOARD.needs[0] as Row)
   expect(shown.merging.map(row => row.key)).toEqual(['merging-70', 'merging-61'])
-  expect(shown.merging[1]?.text).toBe('Model fresh food  (queued)')
+  expect(shown.merging[1]?.text).toBe('Model fresh food  (waiting)')
+  expect(shown.merging[1]?.merge).toEqual({ rank: 2, state: 'waiting' })
   expect(shown.merged).toEqual(BOARD.merged)
   expect(shown.needs.some(row => row.key === 'pr-61')).toBe(false)
 })
@@ -241,6 +263,9 @@ test('a continued issue moves to Queued as continuing', () => {
     text: 'Bake the lightmaps  (continuing)', number: 1297, url: undefined, title: 'Bake the lightmaps',
     note: 'continuing', actions: ['open'] })
   expect(moveToRestarted(shown, stopped).needs).toEqual([])
+  // One that names its issue's draft keeps both numbers.
+  expect(moveToRestarted(shown, { ...stopped, number: 1298, issue: 1297, pr: true }).queued.at(-1)).toMatchObject({
+    number: 1298, issue: 1297, pr: true, note: 'continuing' })
 })
 
 test('a stopped merge queue says so as a toast, and its review keeps its state in Merging', () => {
@@ -249,22 +274,23 @@ test('a stopped merge queue says so as a toast, and its review keeps its state i
     .toBe('The merge queue stopped: the main checkout has uncommitted changes to README.md, which #275 changes. '
       + 'Commit, stash, or undo them.')
   const ref = { number: 275, pr: true, url: 'https://x/275' }
-  expect(mergingRow('Fix', 'README.md uncommitted in the main checkout', ref, 'stopped').state).toBe('stopped')
-  expect('state' in mergingRow('Fix', 'queued', ref)).toBe(false)
+  const place = { rank: 1, state: 'waiting' as const }
+  expect(mergingRow('Fix', 'README.md uncommitted in the main checkout', ref, place, 'stopped').state).toBe('stopped')
+  expect('state' in mergingRow('Fix', undefined, ref, place)).toBe(false)
 })
 
 test('an unpicked issue keeps its place in Queued, reads the note the board kept for it, and shows Start', () => {
-  const picked: Row = { key: 'queued-46', text: 'Pave the trail  (picked; waits for a free agent slot)', number: 46,
-    title: 'Pave the trail', note: 'picked; waits for a free agent slot', unpicked: 'waits for Start',
+  const picked: Row = { key: 'queued-46', text: 'Pave the trail  (you pressed Start; waiting for a free agent slot)', number: 46,
+    title: 'Pave the trail', note: 'you pressed Start; waiting for a free agent slot', unpicked: 'waiting for you to press Start',
     actions: ['open', 'unpick', 'to-open', 'up', 'top'] }
   const shown = { ...BOARD, queued: [...BOARD.queued, picked] }
   const moved = moveToUnpicked(shown, picked)
   expect(moved.queued.map(row => row.key)).toEqual(['waiting-45', 'queued-46'])
-  expect(moved.queued[1]).toEqual({ key: 'queued-46', text: 'Pave the trail  (waits for Start)', number: 46,
-    title: 'Pave the trail', note: 'waits for Start', pick: 46, actions: ['open', 'start', 'to-open', 'up', 'top'] })
+  expect(moved.queued[1]).toEqual({ key: 'queued-46', text: 'Pave the trail  (waiting for you to press Start)', number: 46,
+    title: 'Pave the trail', note: 'waiting for you to press Start', pick: 46, actions: ['open', 'start', 'to-open', 'up', 'top'] })
   expect(moved.queued[0]).toBe(BOARD.queued[0])
   // On Hold, an issue nobody picked reads no note.
-  const held = moveToUnpicked(shown, { ...picked, note: 'picked; starts on Resume', unpicked: '' })
+  const held = moveToUnpicked(shown, { ...picked, note: 'you pressed Start; starts when you press Resume', unpicked: '' })
   expect([held.queued[1]?.text, held.queued[1]?.note]).toEqual(['Pave the trail', undefined])
 })
 
@@ -312,6 +338,18 @@ test('an issue moves up, down, or to the top or bottom of its section, and a sta
   expect(moveInList(board, last, 'top').next).toBe(board.next)
   expect(moveInList(board, PARKED[3] as Row, 'top')).toBe(board)
   expect(moveInList(board, BOARD.queued[0] as Row, 'top')).toBe(board)
+})
+
+test('a review moves in the merge queue, with its place counted again, and one set aside stays last', () => {
+  const at = (number: number, rank: number, key = `merging-${number}`): Row => ({ key, text: `PR ${number}`, number,
+    pr: true, merge: { rank, state: 'waiting' }, actions: ['open'] })
+  const board = { ...BOARD, merging: withListMoves([at(61, 1), at(62, 2), at(63, 3), at(64, 4, 'aside-64')]) }
+  const [first, , third, aside] = board.merging as [Row, Row, Row, Row]
+  expect(listMoveOf(board, third, 'top')).toEqual({ before: 61 })
+  const places = (shown: Board) => shown.merging.map(one => [one.number, one.merge?.rank])
+  expect(places(moveInList(board, third, 'top'))).toEqual([[63, 1], [61, 2], [62, 3], [64, 4]])
+  expect(places(moveInList(board, first, { after: 62 }))).toEqual([[62, 1], [61, 2], [63, 3], [64, 4]])
+  expect(listMoveOf(board, aside, 'up')).toBeNull()
 })
 
 test('a drop puts an issue right above or below another in its section, and one beside an issue it lacks does nothing',
